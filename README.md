@@ -92,7 +92,7 @@ src/
 ## Credits
 
 - Original project: [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**
-- AI pair-programming & fixes: **Gemini 4 Neon Medium**
+- AI pair-programming, **Ambient Light**, & fixes: **Gemini 4 Neon Medium**
 - Powered by [mpv](https://mpv.io), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), [Return YouTube Dislike](https://returnyoutubedislike.com), [GPUI](https://www.gpui.rs), and [FFmpeg](https://ffmpeg.org)
 
 Independent project; not affiliated with or endorsed by YouTube or Google.
