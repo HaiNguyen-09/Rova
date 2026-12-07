@@ -19,6 +19,7 @@
 > Forked from [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**.<br>
 > StreamTube Desktop is cool but too much bug so i fixed most of it.<br>
 > Built and fixed with **Gemini 4 Neon Medium**.
+> Note that some StreamTube files still here, maybe linuxes too but i dont think it will work 100%.
 
 ## Why
 
