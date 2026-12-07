@@ -54,6 +54,7 @@ Rova 1.0 versus `youtube.com` in Microsoft Edge / Firefox on Windows, playing 10
 | Processes | 11–12 | **1** |
 | RAM, playing 1080p | ~1,193–1,203 MB | **~476 MB** |
 | Ram, idle | ~800-1.3 MB | **~452 MB** |
+
 wao idle and playing 20mb difference, it shouldnt be there...
 
 ## Building
