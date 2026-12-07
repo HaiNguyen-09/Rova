@@ -1,4 +1,4 @@
-# Contributing to Stream Tube
+# Contributing to Rova
 
 Thanks for wanting to help. Bug fixes, small improvements and translations are
 always welcome. For anything bigger, please open an issue first so we can agree
@@ -6,9 +6,8 @@ on the approach before you spend time on it.
 
 ## Building
 
-See [Building](README.md#building) in the README. In short: Rust 1.85 or newer,
-`libmpv-2.dll` in `third_party/mpv/` on Windows (or libmpv from your package
-manager on Linux), then:
+See [Building](README.md#building) in the README. In short: Rust 1.85 or newer and
+`libmpv-2.dll` in `third_party/mpv/` on Windows, then:
 
 ```sh
 cargo build --release
@@ -40,9 +39,8 @@ cargo test --release
 
 ## Pull request checks
 
-Every pull request is built and tested on Windows and Linux. The Linux check also
-builds the `.deb`, `.rpm` and AppImage. A PR needs both checks to pass before it
-can be merged.
+Every pull request is built and tested on Windows. A PR needs checks to pass before
+it can be merged.
 
 ## Reporting bugs
 

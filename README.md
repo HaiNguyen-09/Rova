@@ -75,7 +75,7 @@ The executable is built at `target\release\rova.exe` (place `libmpv-2.dll` besid
 To package the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.0 installer\rova.iss
 ```
 
 ## Project layout

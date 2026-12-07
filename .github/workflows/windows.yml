@@ -98,13 +98,13 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress | Out-Null
           }
-          & $iscc /Q "/DAppVersion=$version" installer\streamtube.iss
+          & $iscc /Q "/DAppVersion=$version" installer\rova.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
           # zip: the app and libmpv, to run without installing
-          $name = "StreamTube-$version-windows-x64"
+          $name = "Rova-$version-windows-x64"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/streamtube.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
+          Copy-Item target/release/rova.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
           New-Item -ItemType Directory -Force "dist/$name/vulkan" | Out-Null
           Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt "dist/$name/vulkan/"
           Copy-Item LICENSE "dist/$name/LICENSE.txt"
