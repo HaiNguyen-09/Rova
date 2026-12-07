@@ -271,6 +271,12 @@ pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut
     }
 }
 
+pub fn return_from_pip(pip_player: Entity<Player>, video_id: String, window: &mut Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.return_from_pip_tab(pip_player, video_id, window, cx));
+    }
+}
+
 pub fn go_back(window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.back(window, cx));
@@ -1910,6 +1916,51 @@ impl AppView {
         }
     }
 
+    pub fn return_from_pip_tab(&mut self, pip_player: Entity<Player>, video_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Look for an existing tab watching this video.
+        let found = (0..self.tabs.len()).find(|&i| {
+            let route = if i == self.active_tab { &self.route } else { &self.tabs[i].route };
+            matches!(route, Route::Watch { id, .. } if id == &video_id)
+        });
+        if let Some(idx) = found {
+            if idx != self.active_tab {
+                self.switch_tab(idx, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        // Check if any tab's player is still holding this video (e.g., user went back to Home).
+        let owner_tab = if self.independent_tab_playback {
+            (0..self.tabs.len()).find(|&i| {
+                self.tabs[i].player.as_ref().is_some_and(|p| p == &pip_player)
+            })
+        } else {
+            Some(self.active_tab)
+        };
+        let route = Route::Watch { id: video_id, playlist: None, start: None };
+        if self.tabs.len() >= MAX_TABS {
+            if let Some(idx) = owner_tab {
+                if idx != self.active_tab {
+                    self.switch_tab(idx, window, cx);
+                }
+                self.go(route, window, cx);
+                return;
+            }
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let at = self.active_tab + 1;
+        let mut tab = Tab::new(id, route, false);
+        if self.independent_tab_playback {
+            if let Some(prev_idx) = owner_tab {
+                self.tabs[prev_idx].player = None;
+            }
+            tab.player = Some(pip_player);
+        }
+        self.tabs.insert(at, tab);
+        self.switch_tab(at, window, cx);
+    }
+
     pub fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
@@ -2504,6 +2555,8 @@ impl AppView {
 
     fn render_dl_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
+        let nav_hover = crate::ui::cards::card_hover_bg(p);
+        let nav_active: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
         let (active, prog) = crate::downloads::summary(cx);
         let open = self.dl_panel;
         let mut btn = div()
@@ -2516,8 +2569,9 @@ impl AppView {
             .size_10()
             .rounded_full()
             .cursor_pointer()
-            .when(open, |d| d.bg(p.hover))
-            .hover(move |s| s.bg(p.hover))
+            .when(open, |d| d.bg(nav_hover))
+            .hover(move |s| s.bg(nav_hover))
+            .active(move |s| s.bg(nav_active))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dl_panel ^= true;
                 cx.notify();
@@ -3120,6 +3174,13 @@ impl AppView {
         } else {
             p.chip
         };
+        let nav_hover = crate::ui::cards::card_hover_bg(p);
+        let nav_active: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+        let nav_btn = |id: &'static str, name: &'static str| {
+            icon_button(id, name, cx)
+                .hover(move |s| s.bg(nav_hover))
+                .active(move |s| s.bg(nav_active))
+        };
         let bar = div()
             .id("topbar")
             .flex()
@@ -3133,7 +3194,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon_button("menu", "menu", cx).on_click(cx.listener(|this, _, window, cx| {
+                    .child(nav_btn("menu", "menu").on_click(cx.listener(|this, _, window, cx| {
                         if this.menu_is_drawer(window) {
                             this.drawer_open ^= true;
                         } else {
@@ -3144,19 +3205,19 @@ impl AppView {
                         cx.refresh_windows();
                     })))
                     .child(
-                        icon_button("back", "arrow-left", cx)
+                        nav_btn("back", "arrow-left")
                             .when(!can_back, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
                     .child(
-                        icon_button("forward", "arrow-right", cx)
+                        nav_btn("forward", "arrow-right")
                             .when(!can_forward, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                     )
                     .when(roomy, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
+                        d.child(nav_btn("refresh", "rotate-cw").on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                             .child(
-                                icon_button("new-tab", "plus", cx)
+                                nav_btn("new-tab", "plus")
                                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                             )
                     })
@@ -3192,11 +3253,32 @@ impl AppView {
                             .h_10()
                             .items_center()
                             .pl_4()
+                            .pr_1()
                             .rounded_l_full()
-                            .border_1()
-                            .border_color(p.border)
                             .bg(search_bg)
-                            .child(Input::new(&self.search).appearance(false).cleanable(true)),
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(false)))
+                            .when(!self.search.read(cx).value().is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("search-clear")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(38.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(nav_hover))
+                                        .active(move |s| s.bg(nav_active))
+                                        .child(icon("x").size(px(18.)).text_color(p.text2))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.suggestions.clear();
+                                            this.show_suggestions = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -3207,12 +3289,10 @@ impl AppView {
                             .w(px(64.))
                             .h_10()
                             .rounded_r_full()
-                            .border_1()
-                            .border_l_0()
-                            .border_color(p.border)
                             .bg(search_btn_bg)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover))
+                            .hover(move |s| s.bg(nav_hover))
+                            .active(move |s| s.bg(nav_active))
                             .child(icon("search").text_color(p.text))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let q = this.search.read(cx).value().to_string();
@@ -3693,12 +3773,7 @@ impl AppView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.drawer_open = false;
                             cx.notify();
-                        }))
-                        .with_animation(
-                            "drawer-scrim-in",
-                            Animation::new(std::time::Duration::from_millis(200)),
-                            |d, t| d.bg(hsla(0., 0., 0., 0.45 * t)),
-                        ),
+                        })),
                 )
                 .child(
                     div()
@@ -3706,7 +3781,7 @@ impl AppView {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .bg(Hsla { a: 0.80, ..p.bg })
+                        .bg(p.bg)
                         .border_r_1()
                         .border_color(p.border)
                         .shadow_2xl()

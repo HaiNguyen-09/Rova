@@ -365,6 +365,10 @@ impl PlayerView {
         paused || self.menu.is_some() || self.drag_seek.is_some() || Instant::now() < self.show_until
     }
 
+    pub fn controls_visible_now(&self, cx: &App) -> bool {
+        self.controls_visible(self.player.read(cx).paused)
+    }
+
     /// Closes the gear menu if it is open (Esc closes it before leaving the page).
     pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
         if self.menu.take().is_none() {
@@ -2058,14 +2062,6 @@ impl PlayerView {
             .gap_1()
             // youtube.com's bar, right side: Subtitles/CC, Settings, Miniplayer,
             // Theater, Fullscreen
-            .when(!has_captions, |d| {
-                // like youtube.com, the button stays, dimmed, when a video has no captions
-                d.child(
-                    div().id("c-cc-none").flex().flex_none().items_center().justify_center().size(if compact { px(32.) } else { px(40.) })
-                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Subtitles/closed captions unavailable")).build(window, cx))
-                        .child(icon("captions-off").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
-                )
-            })
             .when(has_captions, |d| {
                 d.child(
                     ctl_btn("c-cc", if caption_on { "captions" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
@@ -2316,15 +2312,16 @@ impl PlayerView {
         } else {
             px(300.)
         };
-        let mut panel = div()
+        let panel = div()
             .id("player-menu")
+            .flex()
+            .flex_col()
             .absolute()
             .right_3()
             .bottom(bottom_off)
             .w(menu_w)
             .max_h(max_h)
-            .overflow_y_scroll()
-            .py_2()
+            .overflow_hidden()
             .rounded_xl()
             .bg(hsla(0., 0., 0.11, 0.92))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2337,6 +2334,16 @@ impl PlayerView {
                     cx.notify();
                 }
             }));
+        let mut top_header: Option<AnyElement> = None;
+        let mut body = div()
+            .id("player-menu-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_2();
+        let mut bottom_footer: Option<AnyElement> = None;
         match menu {
             Menu::Main => {
                 let q = if pl.audio_only {
@@ -2363,7 +2370,7 @@ impl PlayerView {
                 // Subtitles/CC, Playback speed, Quality. The app's own audio options go
                 // first, where youtube.com has Stable Volume; Loop, Stats for nerds and the
                 // rest are in the right-click menu, as on youtube.com.
-                panel = panel
+                body = body
                     .child(
                         div()
                             .id("m-ao")
@@ -2461,9 +2468,9 @@ impl PlayerView {
                 let cur = pl.quality;
                 let quals = pl.available_qualities();
                 let playing = pl.current_height();
-                panel = panel.child(header("Quality", Menu::Main, cx));
+                top_header = Some(header("Quality", Menu::Main, cx).flex_none().into_any_element());
                 for q in quals {
-                    panel = panel.child(
+                    body = body.child(
                         row(SharedString::from(format!("q-{q}")), None, format!("{q}p{}", if q >= 2160 { " 4K" } else if q >= 1440 { " HD" } else { "" }), None, q == cur)
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
@@ -2474,16 +2481,16 @@ impl PlayerView {
                 }
                 // last, like youtube.com: the best the video offers, showing what plays now
                 let auto = if cur == 0 && playing > 0 { format!("{} ({playing}p)", translate("Auto")) } else { translate("Auto").to_string() };
-                panel = panel.child(row("q-auto".into(), None, auto, None, cur == 0).on_click(cx.listener(|t, _, _, cx| {
+                body = body.child(row("q-auto".into(), None, auto, None, cur == 0).on_click(cx.listener(|t, _, _, cx| {
                     t.menu = None;
                     t.player.update(cx, |p, cx| p.set_quality(0, cx));
                 })));
             }
             Menu::Speed => {
                 let cur = pl.speed;
-                panel = panel.child(header("Playback speed", Menu::Main, cx));
+                top_header = Some(header("Playback speed", Menu::Main, cx).flex_none().into_any_element());
                 for s in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
-                    panel = panel.child(
+                    body = body.child(
                         row(SharedString::from(format!("s-{s}")), None, speed_label(s), None, (cur - s).abs() < 0.001)
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
@@ -2491,23 +2498,27 @@ impl PlayerView {
                             })),
                     );
                 }
-                panel = panel.child(
+                bottom_footer = Some(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_center()
                         .gap_3()
                         .py_2()
-                        .child(div().id("s-dec").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
+                        .border_t_1()
+                        .border_color(hsla(0., 0., 1., 0.12))
+                        .child(div().id("s-dec").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.25))).text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
                         .child(div().text_color(white()).text_sm().child(format!("{:.2}x", cur)))
-                        .child(div().id("s-inc").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))),
+                        .child(div().id("s-inc").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.25))).text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() }))))
+                        .into_any_element(),
                 );
             }
             Menu::Captions => {
                 let cur = pl.caption;
                 let tracks = pl.streams.as_ref().map(|s| s.captions.clone()).unwrap_or_default();
-                panel = panel
-                    .child(header("Subtitles/CC", Menu::Main, cx))
+                top_header = Some(header("Subtitles/CC", Menu::Main, cx).flex_none().into_any_element());
+                body = body
                     .child(row("cap-opts".into(), Some("settings"), translate("Options").into(), Some(String::new()), false).on_click(cx.listener(|t, _, _, cx| {
                         t.menu = Some(Menu::CaptionOptions);
                         cx.notify();
@@ -2519,7 +2530,7 @@ impl PlayerView {
                     })),
                 );
                 for (i, c) in tracks.iter().enumerate() {
-                    panel = panel.child(
+                    body = body.child(
                         row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && !c.name.contains("auto") { translate(" (auto-generated)") } else { "" }), None, cur == Some(i))
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
@@ -2531,11 +2542,11 @@ impl PlayerView {
             Menu::Audio => {
                 let cur = pl.audio_track.clone();
                 let tracks = pl.audio_tracks();
-                panel = panel.child(header("Audio track", Menu::Main, cx));
+                top_header = Some(header("Audio track", Menu::Main, cx).flex_none().into_any_element());
                 for (i, t) in tracks.into_iter().enumerate() {
                     let active = cur.as_deref() == Some(t.as_str());
                     let t2 = t.clone();
-                    panel = panel.child(
+                    body = body.child(
                         row(SharedString::from(format!("at-{i}")), None, t, None, active).on_click(cx.listener(move |this, _, _, cx| {
                             this.menu = None;
                             let t3 = t2.clone();
@@ -2546,9 +2557,9 @@ impl PlayerView {
             }
             Menu::Equalizer => {
                 let cur = store::settings_snapshot().eq_preset.clone();
-                panel = panel.child(header("Equalizer", Menu::Main, cx));
+                top_header = Some(header("Equalizer", Menu::Main, cx).flex_none().into_any_element());
                 for &(value, label, _) in crate::player::controller::EQ_PRESETS {
-                    panel = panel.child(row(SharedString::from(format!("eq-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
+                    body = body.child(row(SharedString::from(format!("eq-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
                         t.menu = None;
                         t.player.update(cx, |p, cx| {
                             p.set_eq_preset(value);
@@ -2559,7 +2570,7 @@ impl PlayerView {
             }
             Menu::Ambient => {
                 let s = store::settings_snapshot();
-                let mut hdr = header("Ambient light", Menu::Main, cx).justify_between();
+                let mut hdr = header("Ambient light", Menu::Main, cx).justify_between().flex_none();
                 hdr = hdr.child(
                     div()
                         .id("amb-reset")
@@ -2586,7 +2597,7 @@ impl PlayerView {
                             cx.notify();
                         })),
                 );
-                panel = panel.child(hdr);
+                top_header = Some(hdr.into_any_element());
 
                 let fade_label = if s.ambilight_fade == 0 {
                     translate("Off").to_string()
@@ -2601,7 +2612,7 @@ impl PlayerView {
                 ];
                 for (idx, label, val_str, frac) in sliders {
                     let cell = self.amb_bounds[idx].clone();
-                    panel = panel.child(
+                    body = body.child(
                         div()
                             .px_4()
                             .py_1p5()
@@ -2650,7 +2661,7 @@ impl PlayerView {
                     );
                 }
 
-                panel = panel
+                body = body
                     .child(
                         div()
                             .px_4()
@@ -2732,9 +2743,9 @@ impl PlayerView {
             }
             Menu::AudioOnly | Menu::Annotations => {
                 let cur = pl.audio_only;
-                panel = panel.child(header("Audio only (background)", Menu::Main, cx));
+                top_header = Some(header("Audio only (background)", Menu::Main, cx).flex_none().into_any_element());
                 for (on, label) in [(false, "Off"), (true, "On")] {
-                    panel = panel.child(row(SharedString::from(format!("onoff-{on}")), None, translate(label).into(), None, cur == on).on_click(cx.listener(move |t, _, _, cx| {
+                    body = body.child(row(SharedString::from(format!("onoff-{on}")), None, translate(label).into(), None, cur == on).on_click(cx.listener(move |t, _, _, cx| {
                         t.menu = None;
                         if on != cur {
                             t.player.update(cx, |p, cx| p.set_audio_only(on, cx));
@@ -2764,14 +2775,14 @@ impl PlayerView {
                 } else {
                     rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
                 }
-                panel = panel.child(header("Options", Menu::Captions, cx));
+                top_header = Some(header("Options", Menu::Captions, cx).flex_none().into_any_element());
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
-                    panel = panel.child(row(SharedString::from(format!("co-{i}")), None, translate(label).into(), Some(value), false).on_click(cx.listener(move |t, _, _, cx| {
+                    body = body.child(row(SharedString::from(format!("co-{i}")), None, translate(label).into(), Some(value), false).on_click(cx.listener(move |t, _, _, cx| {
                         t.menu = Some(Menu::CaptionPick(field));
                         cx.notify();
                     })));
                 }
-                panel = panel.child(row("co-reset".into(), None, translate("Reset").into(), None, false).on_click(cx.listener(|t, _, _, cx| {
+                body = body.child(row("co-reset".into(), None, translate("Reset").into(), None, false).on_click(cx.listener(|t, _, _, cx| {
                     let d = store::Settings::default();
                     store::update_settings(|s| {
                         s.caption_font = d.caption_font;
@@ -2807,9 +2818,9 @@ impl PlayerView {
                     CapField::BgOpacity => ("Background opacity", num(CAPTION_OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v)),
                     CapField::Edge => ("Character edge style", text(CAPTION_EDGES, &s.caption_edge, |s, v| s.caption_edge = v.into())),
                 };
-                panel = panel.child(header(title, Menu::CaptionOptions, cx));
+                top_header = Some(header(title, Menu::CaptionOptions, cx).flex_none().into_any_element());
                 for (i, (label, active, set)) in choices.into_iter().enumerate() {
-                    panel = panel.child(row(SharedString::from(format!("cp-{i}")), None, translate(label).into(), None, active).on_click(cx.listener(move |t, _, _, cx| {
+                    body = body.child(row(SharedString::from(format!("cp-{i}")), None, translate(label).into(), None, active).on_click(cx.listener(move |t, _, _, cx| {
                         let set = set.clone();
                         store::update_settings(move |s| set(s));
                         t.player.read(cx).restyle_captions();
@@ -2821,15 +2832,16 @@ impl PlayerView {
             }
             Menu::Aspect => {
                 let cur = store::settings_snapshot().aspect_mode.clone();
-                panel = panel.child(header("Aspect ratio", Menu::Main, cx));
+                top_header = Some(header("Aspect ratio", Menu::Main, cx).flex_none().into_any_element());
                 for &(value, label) in aspect::MODES {
-                    panel = panel.child(row(SharedString::from(format!("ar-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
+                    body = body.child(row(SharedString::from(format!("ar-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
                         t.menu = None;
                         set_aspect_mode(value, cx);
                     })));
                 }
             }
         }
+        let panel = panel.children(top_header).child(body).children(bottom_footer);
         div()
             .id("player-menu-wrap")
             .absolute()

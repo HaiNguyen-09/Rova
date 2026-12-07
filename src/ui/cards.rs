@@ -262,35 +262,9 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     extras.push(MenuItem::new("external-link", t("Open in external player"), move |_, cx| {
         crate::downloads::open_external(&v5.id, cx);
     }));
-    let title_copy = if store::settings_snapshot().dearrow_titles {
-        crate::api::services::branding_cached(&v.id).flatten().and_then(|b| b.title).unwrap_or_else(|| v.title.clone())
-    } else {
-        v.title.clone()
-    };
-    if !title_copy.is_empty() {
-        extras.push(MenuItem::new("copy", t("Copy title"), move |_, cx| {
-            copy_text_to_clipboard(title_copy.clone(), cx);
-        }));
-    }
-    let id = v.id.clone();
-    items.push(MenuItem::new("link", t("Copy link"), move |_, cx| {
-        copy_to_clipboard(format!("https://www.youtube.com/watch?v={id}"), cx);
-    }));
     let id2 = v.id.clone();
     extras.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
         let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
-    }));
-    let hid_id = v.id.clone();
-    let hid_title = v.title.clone();
-    items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| {
-        let (id, title) = (hid_id.clone(), hid_title.clone());
-        store::update_settings(|s| {
-            if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
-                s.hidden_videos.push((id, title));
-            }
-        });
-        toast(cx, t("Video hidden. Manage in Settings → Content filters"));
-        cx.refresh_windows();
     }));
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
@@ -305,20 +279,8 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
             cx.refresh_windows();
         }));
     }
-    if is_watched_in_history(&v.id) {
-        let id3 = v.id.clone();
-        items.push(MenuItem::new("eye-off", t("Remove from history"), move |_, cx| {
-            store::history_remove(&id3);
-            cx.default_global::<Watched>().0.remove(&id3);
-            cx.refresh_windows();
-        }));
-    }
     items.extend(extras);
     items
-}
-
-fn is_watched_in_history(id: &str) -> bool {
-    store::progress_map().contains_key(id)
 }
 
 fn more_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {

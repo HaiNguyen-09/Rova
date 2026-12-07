@@ -32,13 +32,9 @@ Rova brings YouTube to the desktop without keeping a browser tab open, and witho
 - Built-in **SponsorBlock** skips sponsor segments, intros, outros, and self-promotions automatically
 
 **Watching & Player**
-- **Ambient Light**: real-time spatial glow behind the player, automatically paused when minimized or occluded to save GPU/CPU
-- **Dynamic Aspect Ratio**: Watch page, mini player, and Picture-in-Picture automatically match the video's true ratio (`16:9`, `4:3`, `1:1`, `9:16`) with no forced black bars
-- **Picture-in-Picture**: always-on-top PiP window with its own Windows taskbar entry, aspect-locked resizing, and full playback controls
-- **Smart Codec Selection**: prefers AV1 up to 1080p and VP9 for 2K+ (customizable in Settings)
-- **libmpv Engine**: hardware decoding, 360p to 4K, speed control, equalizer, styled captions, chapters panel, seek-bar heatmap, hover previews, and **Stats for nerds** (`Shift+I`)
-- **Tabs & Queue**: multi-tab browsing with independent tab playback, playlists/Mixes as a collapsible queue, and in-app mini player
-- **Comments & Details**: Top, Timed, and Newest comment sorting with threaded replies, **DeArrow** titles/thumbnails, and **Return YouTube Dislike** counts
+- **Ambient Light**: real-time spatial glow behind the player
+- **Picture-in-Picture**: always-on-top PiP window
+- **Tabs & Queue**: multi-tab browsing with independent tab playback, playlists/Mixes as a collapsible queue
 
 **Your data & Downloads**
 - Works locally without an account, or sign in with Google for your Home feed, subscriptions, playlists, and synced watch history
@@ -46,7 +42,7 @@ Rova brings YouTube to the desktop without keeping a browser tab open, and witho
 - Built-in **yt-dlp** + **FFmpeg** download manager for video and audio in any quality
 
 **Looks the way you like**
-- Dark, light, or follow Windows theme with custom accent colors
+- Dark, light, or follow theme with custom accent colors
 - Optional borderless video mode, translucent Ambilight-matched title bar and drawer, and smooth scrollbars
 
 ## Performance
@@ -57,6 +53,8 @@ Rova 1.0 versus `youtube.com` in Microsoft Edge / Firefox on Windows, playing 10
 |---|---|---|
 | Processes | 11–12 | **1** |
 | RAM, playing 1080p | ~1,193–1,203 MB | **~476 MB** |
+| Ram, idle | ~800-1.3 MB | **~452 MB** |
+wao idle and playing 20mb difference, it shouldnt be there...
 
 ## Building
 

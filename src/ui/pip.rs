@@ -30,6 +30,7 @@ pub struct PipView {
     focus: FocusHandle,
     last_ratio: f64,
     _sub: Subscription,
+    _view_sub: Subscription,
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
@@ -104,7 +105,8 @@ pub fn open(cx: &mut App) {
                     cx.notify();
                 }
             });
-            PipView { view, player: pl, focus, last_ratio: ratio, _sub }
+            let _view_sub = cx.observe(&view, |_, _, cx| cx.notify());
+            PipView { view, player: pl, focus, last_ratio: ratio, _sub, _view_sub }
         })
     });
     match res {
@@ -301,6 +303,8 @@ impl Render for PipView {
         }
         // the player's right-click menu opens here, at the pointer (#280)
         let menu = crate::ui::app::menu_element(window, cx);
+        let show_top = self.view.read(cx).controls_visible_now(cx);
+        let pip_player = self.player.clone();
         div()
             .id("pip")
             .group("pip")
@@ -312,7 +316,7 @@ impl Render for PipView {
             .bg(black())
             .font_family(crate::ui::APP_FONT)
             .child(self.view.clone())
-            // top strip: drag to move, close button
+            // top strip: back to tab, drag to move, close button (synced with bottom bar visibility)
             .child(
                 div()
                     .absolute()
@@ -322,14 +326,40 @@ impl Render for PipView {
                     .h(px(32.))
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .invisible()
-                    .group_hover("pip", |s| s.visible())
+                    .justify_between()
+                    .when(!show_top, |d| d.invisible())
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
                         linear_color_stop(hsla(0., 0., 0., 0.), 1.),
                     ))
+                    .child(
+                        div()
+                            .id("pip-back")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(32.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Back to tab")).build(window, cx))
+                            .child(icon("picture-in-picture").size_4().text_color(white()))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let vid = pip_player.read(cx).video.as_ref().map(|v| v.id.clone());
+                                let main_win = main_window(cx);
+                                let pl = pip_player.clone();
+                                close(window, cx);
+                                if let Some(main_win) = main_win {
+                                    let _ = main_win.update(cx, |_, window, cx| {
+                                        window.activate_window();
+                                        if let Some(vid) = vid {
+                                            crate::ui::app::return_from_pip(pl, vid, window, cx);
+                                        }
+                                    });
+                                }
+                            }),
+                    )
                     .child(
                         div()
                             .id("pip-drag")

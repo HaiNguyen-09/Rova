@@ -147,9 +147,6 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
         .collect())
 }
 
-/// Only the first home load of a session starts from the cache.
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub struct HomePage {
     chip: usize,
     items: Load<Arc<Vec<Item>>>,
@@ -172,6 +169,18 @@ enum FeedRow {
 }
 
 fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: Pixels, rem: Pixels, cx: &App) -> Vec<FeedRow> {
+    feed_rows_with(items, settings, columns, width, rem, |id| is_watched(id, cx))
+}
+
+fn feed_rows_with(
+    items: &[Item],
+    settings: &store::Settings,
+    columns: usize,
+    width: Pixels,
+    rem: Pixels,
+    watched: impl Fn(&str) -> bool,
+) -> Vec<FeedRow> {
+    let columns = columns.max(1);
     let shorts_count = ((f32::from(width + rem) / f32::from(px(200.) + rem)).ceil() as usize).clamp(1, 8);
     let row_gap = grid_row_gap();
     let section_gap = rem * 2.0;
@@ -179,7 +188,7 @@ fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: 
     let mut shorts = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if let Item::Video(video) = item {
-            if store::is_filtered(video, settings) || (settings.hide_watched_in_feed && is_watched(&video.id, cx)) {
+            if store::is_filtered(video, settings) || (settings.hide_watched_in_feed && watched(&video.id)) {
                 continue;
             }
             if video.is_short {
@@ -192,8 +201,13 @@ fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: 
         cards.push(index);
     }
 
-    let split = cards.len().min(12);
-    let (first, rest) = cards.split_at(split);
+    let (first, rest) = if shorts.is_empty() {
+        (cards.as_slice(), &cards[cards.len()..])
+    } else {
+        let target = (columns * 2).min(cards.len());
+        let split = if target < cards.len() { (target / columns) * columns } else { target };
+        cards.split_at(split)
+    };
     let mut rows = Vec::new();
     for (index, row) in first.chunks(columns).enumerate() {
         let gap = if index + 1 < first.len().div_ceil(columns) {
@@ -270,15 +284,6 @@ impl HomePage {
         self.serial += 1;
         let serial = self.serial;
         let chip = self.chip;
-        // at startup, show the last feed right away instead of a spinner
-        let mut from_cache = false;
-        if chip == 0 && !crate::incognito::active() && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            if let Some(items) = cached_home() {
-                self.items = Load::Ready(Arc::new(items));
-                from_cache = true;
-            }
-        }
-        let shown_at = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
                 if chip == 0 && crate::api::web::connected() {
@@ -397,18 +402,19 @@ impl HomePage {
                         if chip == 0 && !items.is_empty() {
                             save_home(&items);
                         }
-                        // the cached feed stays if the user is already scrolling through it,
-                        // or has been looking at it for a while: a slow fetch must not swap the
-                        // videos under the pointer (the new feed is saved for the next start)
-                        let scrolled = this.scroll.scroll_px_offset_for_scrollbar().y < px(-40.);
-                        let settled = shown_at.elapsed() > std::time::Duration::from_secs(8);
-                        if !(from_cache && (scrolled || settled)) {
-                            this.items = Load::Ready(Arc::new(items));
-                            this.continuation = cont;
-                        }
+                        this.items = Load::Ready(Arc::new(items));
+                        this.continuation = cont;
                     }
-                    Err(_) if from_cache => {}
-                    Err(e) => this.items = Load::Error(e.to_string()),
+                    Err(e) => {
+                        if chip == 0 && !crate::incognito::active() {
+                            if let Some(cached) = cached_home() {
+                                this.items = Load::Ready(Arc::new(cached));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        this.items = Load::Error(e.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -592,5 +598,53 @@ impl Render for HomePage {
             .flex_col()
             .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod feed_row_tests {
+    use super::{FeedRow, feed_rows_with};
+    use crate::api::types::{Item, VideoItem};
+    use crate::store;
+    use gpui_kit::px;
+
+    fn video(id: &str, is_short: bool) -> Item {
+        Item::Video(VideoItem {
+            id: id.into(),
+            title: id.into(),
+            is_short,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn rows_fill_every_column_above_shorts_across_widths() {
+        let mut items: Vec<Item> = (0..20).map(|i| video(&format!("v{i}"), false)).collect();
+        items.push(video("s0", true));
+        items.push(video("s1", true));
+        let settings = store::Settings::default();
+        for cols in 1..=6 {
+            let rows = feed_rows_with(&items, &settings, cols, px(1500.), px(16.), |_| false);
+            let shorts_pos = rows.iter().position(|r| matches!(r, FeedRow::Shorts { .. })).unwrap();
+            for row in &rows[..shorts_pos] {
+                if let FeedRow::Cards { indices, .. } = row {
+                    assert_eq!(indices.len(), cols, "row above Shorts had partial width for cols={cols}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_stay_continuous_when_no_shorts() {
+        let items: Vec<Item> = (0..20).map(|i| video(&format!("v{i}"), false)).collect();
+        let settings = store::Settings::default();
+        let rows = feed_rows_with(&items, &settings, 5, px(1500.), px(16.), |_| false);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            match row {
+                FeedRow::Cards { indices, .. } => assert_eq!(indices.len(), 5),
+                _ => panic!("expected only card rows"),
+            }
+        }
     }
 }

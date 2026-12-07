@@ -2258,21 +2258,11 @@ impl Render for WatchPage {
             .h(player_h)
             .flex_none()
             .when(full_height, |d| d.w_full().h_full())
-            .when(amb_on, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(-(amb_w - player_w) * 0.5)
-                        .top(-(amb_h - player_h) * 0.5)
-                        .w(amb_w)
-                        .h(amb_h)
-                        .child(self.ambilight.clone()),
-                )
-            })
             .child(player_box);
 
         let body = if theater {
-            return page_scroll("watch-scroll", &self.scroll)
+            div()
+                .flex()
                 .flex_col()
                 .child(
                     div()
@@ -2280,7 +2270,6 @@ impl Render for WatchPage {
                         .flex()
                         .justify_center()
                         .when(!amb_on && !full_height, |d| d.bg(black()))
-                        .pt(ui.header_inset)
                         .child(player_wrap),
                 )
                 .child(
@@ -2294,14 +2283,13 @@ impl Render for WatchPage {
                         .child(div().w(primary_w).flex_none().child(primary_info))
                         .child(div().pt_3().child(secondary)),
                 )
-                .into_any_element();
         } else {
             div()
                 .flex()
                 .justify_center()
                 .gap_6()
                 .px_6()
-                .pt(px(24.) + ui.header_inset)
+                .pt_6()
                 .pb_24()
                 .when(!two_col, |d| d.flex_col())
                 .child(
@@ -2315,7 +2303,70 @@ impl Render for WatchPage {
                 )
                 .child(secondary)
         };
-        page_scroll("watch-scroll", &self.scroll).child(body).into_any_element()
+        let scroll_view = div()
+            .size_full()
+            .pt(ui.header_inset)
+            .overflow_hidden()
+            .child(page_scroll("watch-scroll", &self.scroll).child(body));
+        if amb_on {
+            let sy: Pixels = self.scroll.offset().y;
+            let amb_y = if theater {
+                sy - (amb_h - player_h) * 0.5
+            } else {
+                px(24.) + sy - (amb_h - player_h) * 0.5
+            };
+            let amb_layer = if theater {
+                div()
+                    .absolute()
+                    .top(ui.header_inset + amb_y)
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().w(amb_w).h(amb_h).child(self.ambilight.clone()))
+            } else {
+                div()
+                    .absolute()
+                    .top(ui.header_inset)
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .px_6()
+                    .when(two_col, |d| d.gap_6())
+                    .child(
+                        div()
+                            .w(primary_w)
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(player_w)
+                                    .h(px(1.))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(-(amb_w - player_w) * 0.5)
+                                            .top(amb_y)
+                                            .w(amb_w)
+                                            .h(amb_h)
+                                            .child(self.ambilight.clone()),
+                                    ),
+                            ),
+                    )
+                    .when(two_col, |d| d.child(div().w(side_w).flex_none()))
+            };
+            return div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(amb_layer)
+                .child(scroll_view)
+                .into_any_element();
+        }
+        scroll_view.into_any_element()
     }
 }
 
