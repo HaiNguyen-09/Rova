@@ -181,7 +181,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+const BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -296,9 +296,12 @@ impl LruImageCache {
 /// the pages kept for Back/Forward are told to redraw, so they reload what they need.
 pub fn on_navigate(cx: &mut App) {
     let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) else { return };
-    images.update(cx, |c, _| c.gen_ += 1);
+    images.update(cx, |c, cx| {
+        c.gen_ += 1;
+        c.trim(cx);
+    });
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+        cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;
         let _ = cx.update(|cx| {
             let freed = images.update(cx, |c, cx| c.trim(cx));
             if freed {

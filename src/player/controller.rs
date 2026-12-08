@@ -51,7 +51,7 @@ pub enum KeyboardFeedback {
 }
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
-const BACK_CACHE_SIZE: &str = "32MiB";
+const BACK_CACHE_SIZE: &str = "16MiB";
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
@@ -406,6 +406,7 @@ impl Player {
 
     fn should_render_ambient(&self, s: &store::Settings) -> bool {
         s.ambilight
+            && !self.audio_only
             && self.foreground
             && !self.in_pip
             && !self.window_hidden
@@ -546,9 +547,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "64MiB"),
+            ("demuxer-max-bytes", "32MiB"),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "40"),
+            ("demuxer-readahead-secs", "20"),
             ("cache-pause-initial", "no"),
             ("network-timeout", "10"),
             ("user-agent", ua),
@@ -1373,6 +1374,9 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
+        for old in self.old_frames.drain(..) {
+            cx.drop_image(old, None);
+        }
         crate::player::proxy::cancel_stale(self.proxy_owner);
         let _ = mpv.command(&["stop"]);
         // mpv can still redraw the stopped video's last picture (when the player moves to
@@ -1868,9 +1872,18 @@ impl Player {
     pub fn set_audio_only(&mut self, on: bool, cx: &mut Context<Self>) {
         self.audio_only = on;
         store::update_settings(|s| s.audio_only = on);
+        if on {
+            self.clear_ambient(cx);
+        } else if self.should_render_ambient(&store::settings_snapshot()) {
+            self.refresh_ambient();
+        }
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
+        for old in self.old_frames.drain(..) {
+            cx.drop_image(old, None);
+        }
+        cx.refresh_windows();
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -2424,6 +2437,9 @@ impl Player {
         self.reset_queue();
         self.clear_ambient(cx);
         if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+        for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
         self.sync_idle(cx);

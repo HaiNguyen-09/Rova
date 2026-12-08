@@ -41,8 +41,15 @@ pub(crate) struct CommentDraft {
 }
 
 /// Whether Ambilight spatial glow is active for the current watch layout.
-pub fn ambilight_active(s: &store::Settings, theater: bool, fullscreen: bool, music: bool, in_pip: bool) -> bool {
-    if !s.ambilight || fullscreen || music || in_pip {
+pub fn ambilight_active(
+    s: &store::Settings,
+    theater: bool,
+    fullscreen: bool,
+    music: bool,
+    in_pip: bool,
+    audio_only: bool,
+) -> bool {
+    if !s.ambilight || audio_only || s.audio_only || fullscreen || music || in_pip {
         return false;
     }
     match s.ambilight_layouts.as_str() {
@@ -74,7 +81,7 @@ impl Render for AmbilightView {
         let s = store::settings_snapshot();
         let ui = cx.global::<UiState>();
         let pl = self.player.read(cx);
-        let active = ambilight_active(&s, s.theater_mode, ui.fullscreen, crate::ui::music::on(cx), pl.in_pip)
+        let active = ambilight_active(&s, s.theater_mode, ui.fullscreen, crate::ui::music::on(cx), pl.in_pip, pl.audio_only)
             && !pl.window_hidden
             && !pl.window_ambient_hidden;
         let frame = active.then(|| pl.ambient_frame.clone()).flatten();
@@ -820,8 +827,10 @@ impl WatchPage {
         let channel = w.channel.clone();
         let ch_name_copy = w.channel.name.clone();
         let ch_id_copy = w.channel.id.clone();
-        let in_pip = self.player.read(cx).in_pip;
-        let amb_on = ambilight_active(&s, s.theater_mode, cx.global::<UiState>().fullscreen, crate::ui::music::on(cx), in_pip);
+        let pl_ref = self.player.read(cx);
+        let in_pip = pl_ref.in_pip;
+        let audio_only = pl_ref.audio_only;
+        let amb_on = ambilight_active(&s, s.theater_mode, cx.global::<UiState>().fullscreen, crate::ui::music::on(cx), in_pip, audio_only);
         let btn_bg = if amb_on {
             if p.dark { hsla(0., 0., 0.36, 0.5) } else { hsla(0., 0., 0.92, 0.5) }
         } else {
@@ -1024,8 +1033,10 @@ impl WatchPage {
         let p = pal(cx);
         let expanded = self.desc_expanded;
         let s = store::settings_snapshot();
-        let in_pip = self.player.read(cx).in_pip;
-        let amb_on = ambilight_active(&s, s.theater_mode, cx.global::<UiState>().fullscreen, crate::ui::music::on(cx), in_pip);
+        let pl_ref = self.player.read(cx);
+        let in_pip = pl_ref.in_pip;
+        let audio_only = pl_ref.audio_only;
+        let amb_on = ambilight_active(&s, s.theater_mode, cx.global::<UiState>().fullscreen, crate::ui::music::on(cx), in_pip, audio_only);
         let desc_bg = if amb_on {
             if p.dark { hsla(0., 0., 0.24, 0.5) } else { hsla(0., 0., 0.94, 0.5) }
         } else {
@@ -1701,6 +1712,7 @@ impl WatchPage {
             }
             QueueScrollAction::None => {}
         }
+        let row_hover = Some(if p.dark { hsla(0., 0., 0., 0.25) } else { hsla(0., 0., 0., 0.08) });
         let queue_len = queue.len();
         if !collapsed {
             for (i, v) in queue.iter().enumerate() {
@@ -1741,10 +1753,11 @@ impl WatchPage {
                         .gap_1()
                         .px_1()
                         .child(div().w_4().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
-                        .child(compact_row(
+                        .child(compact_row_with_hover(
                             v,
                             thumb_size,
-                            pos == Some(i),
+                            false,
+                            row_hover,
                             Some(Arc::new(move |_, cx: &mut App| {
                                 let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
                                 plc.update(cx, |p, cx| {
@@ -1764,13 +1777,13 @@ impl WatchPage {
         let plc4 = pl.clone();
         let plc5 = pl.clone();
         let loop_queue = pl.read(cx).loop_queue;
+        let panel_bg = if p.dark { hsla(0., 0., 0.36, 0.5) } else { hsla(0., 0., 0.92, 0.5) };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .rounded_xl()
-                .border_1()
-                .border_color(p.border)
+                .bg(panel_bg)
                 .overflow_hidden()
                 .mb_3()
                 .child(
@@ -1783,7 +1796,6 @@ impl WatchPage {
                         // the panel's overflow_hidden clips to a rectangle, so the header rounds its own corners
                         .when(collapsed, |d| d.rounded_xl())
                         .when(!collapsed, |d| d.rounded_t_xl())
-                        .bg(p.surface)
                         .gap_2()
                         .child(
                             // a long title is cut short so the buttons stay in the panel
@@ -2234,7 +2246,7 @@ impl Render for WatchPage {
             .children(related);
         // Ambilight: spatial blurred glow rendered behind the video player (isolated view)
         let pl_ref = self.player.read(cx);
-        let amb_on = ambilight_active(&settings, theater, ui.fullscreen, crate::ui::music::on(cx), pl_ref.in_pip);
+        let amb_on = ambilight_active(&settings, theater, ui.fullscreen, crate::ui::music::on(cx), pl_ref.in_pip, pl_ref.audio_only);
         let player_w = if full_height {
             vp.width
         } else if theater {

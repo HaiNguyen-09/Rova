@@ -1,5 +1,5 @@
 ; Rova installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.0 installer\streamtube.iss
+; Build:  ISCC.exe /DAppVersion=1.0 installer\rova.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
@@ -23,7 +23,7 @@ DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir={#Root}\dist
 OutputBaseFilename=Rova-{#AppVersion}-setup
-SetupIconFile={#Root}\assets\streamtube.ico
+SetupIconFile={#Root}\assets\rova.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 Uninstallable=not IsPortableUpdate

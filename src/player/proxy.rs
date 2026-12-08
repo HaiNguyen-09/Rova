@@ -87,7 +87,12 @@ pub fn cancel_stale(owner: u64) {
         return;
     }
     if let Some(p) = proxy() {
-        p.generations.lock().entry(owner).and_modify(|g| *g += 1).or_insert(2);
+        let new_gen = {
+            let mut gens = p.generations.lock();
+            let entry = gens.entry(owner).and_modify(|g| *g += 1).or_insert(2);
+            *entry
+        };
+        p.streams.lock().retain(|_, e| e.owner != owner || e.entry_gen == new_gen);
     }
 }
 

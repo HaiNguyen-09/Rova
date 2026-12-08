@@ -1457,10 +1457,8 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }).collect(),
         });
     }
-    if crate::store::settings_snapshot().original_video_titles {
-        if let Ok(title) = original_video_title(video_id) {
-            w.title = title;
-        }
+    if let Ok(title) = original_video_title(video_id) {
+        w.title = title;
     }
     crate::api::json::one_line(&mut w.title);
     crate::api::json::one_line(&mut w.channel.name);
@@ -1491,10 +1489,7 @@ mod original_title_tests {
         crate::store::update_settings(|s| {
             s.language = "ru".into();
             s.region = "US".into();
-            s.original_video_titles = false;
         });
-        assert_eq!(watch_next(id, None).unwrap().title, "Диета без английского");
-        crate::store::update_settings(|s| s.original_video_titles = true);
         assert_eq!(watch_next(id, None).unwrap().title, "The No English Diet");
     }
 }

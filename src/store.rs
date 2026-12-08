@@ -197,7 +197,7 @@ impl Default for Settings {
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             region: "US".into(),
             language: "en".into(),
-            original_video_titles: false,
+            original_video_titles: true,
             stream_backend: "auto".into(),
             display_server: "auto".into(),
             ytdlp_path: String::new(),

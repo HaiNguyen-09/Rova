@@ -650,6 +650,11 @@ pub fn compact_row_with(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn
 
 /// A compact row with its thumbnail at `thumb_size`; `extra` items go into the video's menu.
 pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
+    compact_row_with_hover(v, thumb_size, active, None, on_click, extra, cx)
+}
+
+/// Compact video row with an optional custom hover background override.
+pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, hover_bg: Option<Hsla>, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
     let extra = extra.into();
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
@@ -670,7 +675,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
         .cursor_pointer()
         .group("card")
         .when(active, |d| d.bg(p.hover))
-        .hover(move |s| s.bg(card_hover_bg(p)))
+        .hover(move |s| s.bg(hover_bg.unwrap_or_else(|| card_hover_bg(p))))
         .on_aux_click(middle_click_tab(route.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, extra.clone()))
         .on_click(move |_, window, cx| {

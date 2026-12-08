@@ -648,8 +648,8 @@ struct Tab {
     /// built the first time the tab is shown, so a video opened in the
     /// background doesn't start playing on its own
     page: Option<AnyView>,
-    history: Vec<(Route, AnyView)>,
-    forward: Vec<(Route, AnyView)>,
+    history: Vec<(Route, Option<AnyView>)>,
+    forward: Vec<(Route, Option<AnyView>)>,
     /// the queue and position of the video this tab was playing when it was
     /// left, so coming back resumes it with its queue (one player is shared)
     playback: Option<(String, Vec<crate::api::types::VideoItem>, Option<usize>, f64)>,
@@ -887,8 +887,8 @@ pub struct AppView {
     /// space is down: released quickly it toggles pause, held it plays at 2x
     space_down: bool,
     page: AnyView,
-    pub history: Vec<(Route, AnyView)>,
-    forward: Vec<(Route, AnyView)>,
+    pub history: Vec<(Route, Option<AnyView>)>,
+    forward: Vec<(Route, Option<AnyView>)>,
     search: Entity<InputState>,
     suggestions: Vec<String>,
     history_suggestions: Vec<String>,
@@ -1880,11 +1880,8 @@ impl AppView {
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
         pause_short_on_leave(&old_route, &self.route, cx);
-        // Don't keep stale watch pages in history for the same video
-        self.history.push((old_route, old_page));
-        if self.history.len() > 40 {
-            self.history.remove(0);
-        }
+        // Drop WatchPage/ShortsPage entities immediately on leave and keep cached views bounded
+        Self::push_history_entry(&mut self.history, old_route, old_page);
         self.forward.clear();
         self.sync_window_title(window, cx);
         window.focus(&self.focus, cx);
@@ -2415,13 +2412,43 @@ impl AppView {
         Some(strip.into_any_element())
     }
 
+    fn cache_view_for(route: &Route, page: AnyView) -> Option<AnyView> {
+        if matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
+            None
+        } else {
+            Some(page)
+        }
+    }
+
+    fn push_history_entry(stack: &mut Vec<(Route, Option<AnyView>)>, route: Route, page: AnyView) {
+        let cached = Self::cache_view_for(&route, page);
+        stack.push((route, cached));
+        while stack.len() > 20 {
+            stack.remove(0);
+        }
+        let mut live = stack.iter().filter(|(_, v)| v.is_some()).count();
+        if live > 6 {
+            for (_, v) in stack.iter_mut() {
+                if v.is_some() {
+                    *v = None;
+                    live -= 1;
+                    if live <= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.history.pop() {
             crate::ui::slot::clear_slot(cx);
+            crate::ui::image_cache::on_navigate(cx);
+            let next_page = p.unwrap_or_else(|| build_page(&r, window, cx));
             let cur_r = std::mem::replace(&mut self.route, r);
-            let cur_p = std::mem::replace(&mut self.page, p);
+            let cur_p = std::mem::replace(&mut self.page, next_page);
             pause_short_on_leave(&cur_r, &self.route, cx);
-            self.forward.push((cur_r, cur_p));
+            Self::push_history_entry(&mut self.forward, cur_r, cur_p);
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -2440,10 +2467,12 @@ impl AppView {
     pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.forward.pop() {
             crate::ui::slot::clear_slot(cx);
+            crate::ui::image_cache::on_navigate(cx);
+            let next_page = p.unwrap_or_else(|| build_page(&r, window, cx));
             let cur_r = std::mem::replace(&mut self.route, r);
-            let cur_p = std::mem::replace(&mut self.page, p);
+            let cur_p = std::mem::replace(&mut self.page, next_page);
             pause_short_on_leave(&cur_r, &self.route, cx);
-            self.history.push((cur_r, cur_p));
+            Self::push_history_entry(&mut self.history, cur_r, cur_p);
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -4272,11 +4301,12 @@ impl Render for AppView {
         if let Some(id) = self.pending_watch_sync.take() {
             if let Route::Watch { id: cur, playlist, .. } = &self.route {
                 if *cur != id {
+                    crate::ui::image_cache::on_navigate(cx);
                     let r = Route::Watch { id, playlist: playlist.clone(), start: None };
                     let page = build_page(&r, window, cx);
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
-                    self.history.push((old, old_page));
+                    Self::push_history_entry(&mut self.history, old, old_page);
                 }
             }
         }
@@ -4298,11 +4328,13 @@ impl Render for AppView {
         if cur_player.read(cx).on_watch_page != is_watch {
             cur_player.update(cx, |p, cx| p.set_on_watch_page(is_watch, cx));
         }
-        let in_pip = cur_player.read(cx).in_pip;
+        let cur_pl = cur_player.read(cx);
+        let in_pip = cur_pl.in_pip;
+        let audio_only = cur_pl.audio_only;
         let ui = *cx.global::<UiState>();
         let fullscreen = ui.fullscreen && (is_watch || is_shorts);
         let amb_watch = is_watch
-            && crate::ui::pages::watch::ambilight_active(&s, s.theater_mode, fullscreen, music_on, in_pip);
+            && crate::ui::pages::watch::ambilight_active(&s, s.theater_mode, fullscreen, music_on, in_pip, audio_only);
         let tab_bar_h = if tab_bar_open { TAB_BAR_HEIGHT } else { 0.0 };
         let incognito_h = if crate::incognito::active() { 30.0 } else { 0.0 };
         let header_inset = if amb_watch { px(56.0 + tab_bar_h + incognito_h) } else { px(0.0) };
@@ -4741,8 +4773,8 @@ pub fn refresh_all_pages(cx: &mut App) {
     let ids: Vec<EntityId> = {
         let a = app.read(cx);
         [a.page.entity_id(), a.mini_view.entity_id()].into_iter()
-            .chain(a.history.iter().map(|(_, v)| v.entity_id()))
-            .chain(a.forward.iter().map(|(_, v)| v.entity_id()))
+            .chain(a.history.iter().filter_map(|(_, v)| v.as_ref().map(|v| v.entity_id())))
+            .chain(a.forward.iter().filter_map(|(_, v)| v.as_ref().map(|v| v.entity_id())))
             .collect()
     };
     for id in ids {
