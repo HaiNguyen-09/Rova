@@ -11,11 +11,17 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-/// Web images are decoded to at most this many pixels (854x480), keeping their
-/// shape: cards get 1280x720 thumbnails but draw them about 350 px wide, so
-/// decoding them whole took 3.7 MB each (and as much again on the GPU). Wide
-/// channel banners still come out about 1570 px wide.
-const MAX_PIXELS: u64 = 854 * 480;
+/// Video suggestions / compact cards cap at 360p; Home / grid cards scale between 540p and 720p.
+fn max_pixels_for(url: &str) -> u64 {
+    if url.ends_with("#rova-compact") {
+        return 640 * 360;
+    }
+    let scale = crate::store::settings_snapshot().ui_scale;
+    let t = ((scale - 1.0) / 0.25).clamp(0.0, 1.0);
+    let min_px = (960 * 540) as f32;
+    let max_px = (1280 * 720) as f32;
+    (min_px + (max_px - min_px) * t).round() as u64
+}
 
 type LoadResult = Result<Arc<RenderImage>, ImageCacheError>;
 
@@ -105,14 +111,30 @@ async fn fetch_in_background(url: String) -> anyhow::Result<Arc<RenderImage>> {
 
 /// Downloads an image and decodes it (BGRA, like gpui), shrinking oversized ones.
 fn fetch_decode(url: &str) -> anyhow::Result<Arc<RenderImage>> {
-    let bytes = crate::api::http::get_bytes(url, &[])?;
+    let max_pixels = max_pixels_for(url);
+    let fetch_url = url.strip_suffix("#rova-compact").unwrap_or(url);
+    let bytes = match crate::api::http::get_bytes(fetch_url, &[]) {
+        Ok(b) => b,
+        Err(err) => {
+            if fetch_url.contains("i.ytimg.com/vi_webp/") && fetch_url.ends_with(".webp") {
+                let fallback = fetch_url.replacen("i.ytimg.com/vi_webp/", "i.ytimg.com/vi/", 1);
+                if let Some(stem) = fallback.strip_suffix(".webp") {
+                    crate::api::http::get_bytes(&format!("{stem}.jpg"), &[])?
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+    };
     if let Some(frames) = animated(&bytes) {
         return Ok(Arc::new(RenderImage::new(frames)));
     }
     let img = image::load_from_memory(&bytes)?;
     let (w, h) = (img.width(), img.height());
-    let mut rgba = if w as u64 * h as u64 > MAX_PIXELS {
-        let k = (MAX_PIXELS as f64 / (w as f64 * h as f64)).sqrt() as f32;
+    let mut rgba = if w as u64 * h as u64 > max_pixels {
+        let k = (max_pixels as f64 / (w as f64 * h as f64)).sqrt() as f32;
         let (nw, nh) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
         image::imageops::resize(&img.into_rgba8(), nw, nh, image::imageops::FilterType::Triangle)
     } else {
@@ -181,7 +203,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const BUDGET_BYTES: usize = 24 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -246,6 +268,9 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
+        if self.tick % 4 == 0 {
+            self.trim_in_place(cx);
+        }
         let (g, t) = (self.gen_, self.tick);
         let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
         e.used_gen = g;
@@ -265,6 +290,23 @@ impl LruImageCache {
         self.items.values().map(|e| e.bytes).sum()
     }
 
+    fn evict_keys(&mut self, keys: Vec<(u64, u64, u64)>, total: &mut usize, cx: &mut App) -> bool {
+        let mut freed = false;
+        for (_, _, k) in keys {
+            if *total <= BUDGET_BYTES * 3 / 4 {
+                break;
+            }
+            if let Some(e) = self.items.remove(&k) {
+                *total = total.saturating_sub(e.bytes);
+                if let Some(Ok(img)) = e.item.get() {
+                    cx.drop_image(img, None);
+                }
+                freed = true;
+            }
+        }
+        freed
+    }
+
     /// Frees images not drawn on the current page until the cache is within budget.
     fn trim(&mut self, cx: &mut App) -> bool {
         let mut total = self.total();
@@ -274,20 +316,29 @@ impl LruImageCache {
         let gen_ = self.gen_;
         let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
         old.sort_unstable();
-        let mut freed = false;
-        for (_, _, k) in old {
-            if total <= BUDGET_BYTES * 3 / 4 {
-                break;
-            }
-            if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
-                if let Some(Ok(img)) = e.item.get() {
-                    cx.drop_image(img, None);
-                }
-                freed = true;
-            }
+        self.evict_keys(old, &mut total, cx)
+    }
+
+    /// Evicts older decoded images even during long single-page scrolling (e.g. Watch feeds/comments).
+    fn trim_in_place(&mut self, cx: &mut App) {
+        let mut total = self.total();
+        if total <= BUDGET_BYTES {
+            return;
         }
-        freed
+        self.trim(cx);
+        total = self.total();
+        if total <= BUDGET_BYTES {
+            return;
+        }
+        let tick = self.tick;
+        let mut stale: Vec<(u64, u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(_, e)| tick.saturating_sub(e.used_tick) > 24)
+            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
+            .collect();
+        stale.sort_unstable();
+        self.evict_keys(stale, &mut total, cx);
     }
 }
 

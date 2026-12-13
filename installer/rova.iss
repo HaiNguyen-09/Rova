@@ -1,9 +1,9 @@
 ; Rova installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.0 installer\rova.iss
+; Build:  ISCC.exe /DAppVersion=1.1 installer\rova.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "1.0"
+  #define AppVersion "1.1"
 #endif
 #define AppName "Rova"
 #define AppExe "rova.exe"

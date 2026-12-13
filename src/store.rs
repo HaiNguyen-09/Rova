@@ -273,7 +273,7 @@ impl Default for Settings {
             thumb_radius: 12.0,
             caption_size: 40,
             caption_background: true,
-            caption_font: "sans".into(),
+            caption_font: "roboto".into(),
             caption_color: 0xFFFFFF,
             caption_opacity: 100,
             caption_bg_color: 0x000000,
@@ -374,9 +374,16 @@ pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
 
 fn write_settings_file(s: &Settings) -> Result<()> {
     let path = settings_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let bytes = serde_json::to_vec_pretty(s)?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
-    std::fs::rename(&tmp, &path)?;
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&path, &bytes)?;
     Ok(())
 }
 
@@ -471,7 +478,6 @@ fn persist_worker() -> &'static Mutex<std::sync::mpsc::Sender<PersistJob>> {
                                 other => backlog.push_back(other),
                             }
                         }
-                        let _ = write_settings_file(&latest);
                         let _ = save_setting_json("settings", &*latest);
                     }
                     PersistJob::Kv(key, value) => {
@@ -502,8 +508,10 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
         }
         *current = arc.clone();
     }
+    if let Err(e) = write_settings_file(&arc) {
+        eprintln!("streamtube: could not write settings.json: {e}");
+    }
     if cfg!(test) || persist_worker().lock().send(PersistJob::Settings(arc.clone())).is_err() {
-        let _ = write_settings_file(&arc);
         let _ = save_setting_json("settings", &*arc);
     }
 }
@@ -1126,12 +1134,17 @@ pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
     ).ok()
 }
 
-pub fn resume_position(video_id: &str) -> Option<f64> {
-    if crate::incognito::active() {
-        return None;
+/// Forgets where a video was left, treating it as not started. Used when the
+/// saved position was near the end and the next visit should start over.
+pub fn clear_playback_progress(video_id: &str, duration: f64) {
+    if crate::incognito::active() || !settings_snapshot().history_enabled {
+        return;
     }
-    let (progress, duration) = playback_position(video_id)?;
-    (progress > 10.0 && (duration <= 0.0 || progress < duration - 15.0)).then_some(progress)
+    let duration = if duration.is_finite() && duration >= 0.0 { duration } else { 0.0 };
+    let result = write_local_progress(&mut db().lock(), video_id, 0.0, duration, chrono::Utc::now().timestamp_millis());
+    if let Err(error) = result {
+        eprintln!("streamtube: could not clear playback position: {error}");
+    }
 }
 
 pub fn history_merge_remote(
@@ -1802,6 +1815,24 @@ mod settings_tests {
         assert_eq!(s.blocked_keywords, vec!["spoiler".to_string()]);
         assert_eq!(s.sb_actions.get("sponsor").map(String::as_str), Some("ask"));
         assert_eq!(s.default_quality, Settings::default().default_quality);
+    }
+
+    #[test]
+    fn caption_settings_persist_to_settings_file_and_reload() {
+        init();
+        update_settings(|s| {
+            s.captions_enabled = true;
+            s.captions_lang = "vi".into();
+            s.caption_font = "serif".into();
+            s.caption_size = 52;
+            s.caption_background = false;
+        });
+        let reloaded = load_settings();
+        assert!(reloaded.captions_enabled);
+        assert_eq!(reloaded.captions_lang, "vi");
+        assert_eq!(reloaded.caption_font, "serif");
+        assert_eq!(reloaded.caption_size, 52);
+        assert!(!reloaded.caption_background);
     }
 
     #[test]

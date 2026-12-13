@@ -752,12 +752,6 @@ impl SettingsPage {
                 cx,
             ))
             .child(row(
-                "Aspect ratio",
-                "Crop the black bars of letterboxed films to fill an ultrawide screen, or zoom the picture. Z changes it while watching",
-                self.choice("aspect", &crate::player::aspect::MODES.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(), s.aspect_mode.clone(), |s, v| s.aspect_mode = v, cx),
-                cx,
-            ))
-            .child(row(
                 "Preferred codec",
                 "Up to 1080p (2K+ uses VP9, no AV1)",
                 self.choice(
@@ -1308,7 +1302,7 @@ impl SettingsPage {
     fn about(&self, cx: &mut Context<Self>) -> Div {
         let mpv = crate::player::mpv::available();
         card(cx)
-            .child(row("Rova", "Version 1.0", div(), cx))
+            .child(row("Rova", "Version 1.1", div(), cx))
             .child(row("Made by", "h_nguynn0", div(), cx))
             .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))

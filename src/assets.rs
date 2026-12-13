@@ -45,9 +45,6 @@ impl AssetSource for Assets {
         if path == "brand/logo.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.png"))));
         }
-        if path == "brand/logo.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.svg"))));
-        }
         if path == "brand/union.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/union.svg"))));
         }
@@ -58,11 +55,6 @@ impl AssetSource for Assets {
                 let svg = include_str!("../assets/logo/union.svg")
                     .replacen("width=\"1350\" height=\"1405\"", &format!("width=\"{w}\" height=\"{h}\""), 1);
                 return Ok(Some(Cow::Owned(svg.into_bytes())));
-            }
-        }
-        if let Some(hex) = path.strip_prefix("brand/logo-").and_then(|p| p.strip_suffix(".svg")) {
-            if let Ok(accent) = u32::from_str_radix(hex, 16) {
-                return Ok(Some(Cow::Owned(crate::ui::app_icon::logo_svg(accent).into_bytes())));
             }
         }
         if let Some((_, body)) = EXTRA.iter().find(|(p, _)| *p == path) {

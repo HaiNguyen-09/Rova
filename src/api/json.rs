@@ -129,6 +129,17 @@ pub fn is_members_only(v: &Value) -> bool {
     }
 }
 
+/// Rewrites standard i.ytimg.com JPEG thumbnail URLs to WebP for smaller downloads.
+pub fn prefer_webp_thumb(url: &str) -> String {
+    if url.contains("i.ytimg.com/vi/") && url.ends_with(".jpg") && !url.contains('?') {
+        let swapped = url.replacen("i.ytimg.com/vi/", "i.ytimg.com/vi_webp/", 1);
+        if let Some(stem) = swapped.strip_suffix(".jpg") {
+            return format!("{stem}.webp");
+        }
+    }
+    url.to_string()
+}
+
 /// Largest thumbnail url in a {thumbnails:[...]} or {sources:[...]} object.
 pub fn best_thumb(v: &Value) -> Option<String> {
     let arr = v
@@ -144,7 +155,7 @@ pub fn best_thumb(v: &Value) -> Option<String> {
         .filter(|t| w(t) >= 600 || h(t) >= 700)
         .min_by_key(|t| w(t) * h(t).max(1))
         .or_else(|| arr.iter().max_by_key(w))?;
-    best.get("url").and_then(Value::as_str).map(fix_url).map(|u| limit_avatar(&u))
+    best.get("url").and_then(Value::as_str).map(fix_url).map(|u| prefer_webp_thumb(&limit_avatar(&u)))
 }
 
 #[cfg(test)]
@@ -155,17 +166,29 @@ mod avatar_tests {
         assert_eq!(super::limit_avatar("https://yt3.ggpht.com/abc=s88-c-k"), "https://yt3.ggpht.com/abc=s88-c-k");
         assert_eq!(super::limit_avatar("https://i.ytimg.com/vi/x/hq720.jpg"), "https://i.ytimg.com/vi/x/hq720.jpg");
     }
+
+    #[test]
+    fn converts_ytimg_jpeg_to_webp() {
+        assert_eq!(
+            super::prefer_webp_thumb("https://i.ytimg.com/vi/abc123/hqdefault.jpg"),
+            "https://i.ytimg.com/vi_webp/abc123/hqdefault.webp"
+        );
+        assert_eq!(
+            super::prefer_webp_thumb("https://i.ytimg.com/vi/abc123/hq720.jpg?sqp=-oaymwEc"),
+            "https://i.ytimg.com/vi/abc123/hq720.jpg?sqp=-oaymwEc"
+        );
+    }
 }
 
-/// A thumbnail sized for a 168 pt recommendation card on a Retina display.
+/// A thumbnail sized around 360p for recommendation / Up Next compact cards.
 pub fn compact_thumb(v: &Value) -> Option<String> {
     let images = v.get("thumbnails").or_else(|| v.get("sources"))?.as_array()?;
     images
         .iter()
         .filter_map(|image| Some((image.get("width")?.as_u64()?, image.get("url")?.as_str()?)))
-        .filter(|(width, _)| (320..=480).contains(width))
-        .min_by_key(|(width, _)| width.abs_diff(336))
-        .map(|(_, url)| fix_url(url))
+        .filter(|(width, _)| (320..=640).contains(width))
+        .min_by_key(|(width, _)| width.abs_diff(480))
+        .map(|(_, url)| prefer_webp_thumb(&fix_url(url)))
 }
 
 pub fn small_thumb(v: &Value) -> Option<String> {

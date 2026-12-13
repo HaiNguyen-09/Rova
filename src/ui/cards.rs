@@ -645,16 +645,16 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
 
 /// Compact playlist or queue row with its own menu actions.
 pub fn compact_row_with(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
-    compact_row(v, size(px(168.), px(94.)), active, on_click, extra, cx)
+    compact_row_with_hover(v, size(px(168.), px(94.)), active, None, false, on_click, extra, cx)
 }
 
 /// A compact row with its thumbnail at `thumb_size`; `extra` items go into the video's menu.
 pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
-    compact_row_with_hover(v, thumb_size, active, None, on_click, extra, cx)
+    compact_row_with_hover(v, thumb_size, active, None, true, on_click, extra, cx)
 }
 
 /// Compact video row with an optional custom hover background override.
-pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, hover_bg: Option<Hsla>, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
+pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, hover_bg: Option<Hsla>, text_shadow: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
     let extra = extra.into();
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
@@ -663,6 +663,13 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
     } else {
         thumb
     };
+    let thumb = if thumb.starts_with("http") && !thumb.contains('#') {
+        format!("{thumb}#rova-compact")
+    } else {
+        thumb
+    };
+    let meta = meta_line(v);
+    let sub_color = if text_shadow { crate::ui::ambient_text2(p) } else { p.text2 };
     let route = watch_route(v);
     div()
         .id(SharedString::from(format!("cr-{}", v.id)))
@@ -695,14 +702,25 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(video_title(SharedString::from(format!("crt-{}", v.id)), title).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text))
+                .child(
+                    crate::ui::shadowed_text(
+                        title.clone(),
+                        video_title(SharedString::from(format!("crt-{}", v.id)), title).text_color(p.text),
+                        text_shadow,
+                        p,
+                        Some(2),
+                        false,
+                    )
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child({
                     // the channel name opens the channel, like on youtube.com; the rest of the row opens the video
                     let cid = v.channel_id.clone();
                     div()
                         .id(SharedString::from(format!("crc-{}", v.id)))
                         .text_xs()
-                        .text_color(p.text2)
+                        .text_color(sub_color)
                         .truncate()
                         .when(cid.is_some(), |d| d.cursor_pointer().hover(move |s| s.text_color(p.text)))
                         .on_click(move |_, window, cx| {
@@ -713,9 +731,26 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                             }
                             navigate(Route::Channel(id), window, cx);
                         })
-                        .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("crn-{}", v.id)), v.channel_name.clone()))
+                        .child(crate::ui::shadowed_text(
+                            v.channel_name.clone(),
+                            gpui_kit::base::SelectableText::new(SharedString::from(format!("crn-{}", v.id)), v.channel_name.clone()),
+                            text_shadow,
+                            p,
+                            None,
+                            true,
+                        ))
                 })
-                .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v)))
+                .child(
+                    crate::ui::shadowed_text(
+                        meta.clone(),
+                        div().text_color(sub_color).truncate().child(meta),
+                        text_shadow,
+                        p,
+                        None,
+                        true,
+                    )
+                    .text_xs(),
+                )
                 .children(members_only_label(v, p)),
         )
         .child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx))

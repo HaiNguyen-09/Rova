@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
-const CHUNK: u64 = 8 << 20;
+const CHUNK: u64 = 2 << 20;
 /// How long a freshly handed-out stream URL may answer 403 before it counts as refused.
 const FRESH_URL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -20,7 +20,7 @@ type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 
 pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
-    const MAX_BYTES: usize = 8 << 20;
+    const MAX_BYTES: usize = 2 << 20;
     if text.len() > MAX_BYTES / 2 || !text.starts_with("#EXTM3U") {
         return;
     }

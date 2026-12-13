@@ -315,7 +315,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
 }
 
 pub fn default_thumb(id: &str) -> String {
-    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+    format!("https://i.ytimg.com/vi_webp/{id}/hqdefault.webp")
 }
 
 fn parse_reel_item(r: &Value) -> Option<VideoItem> {
@@ -2321,7 +2321,7 @@ mod channel_tab_tests {
         assert_eq!(show.title, "Creator show");
         assert_eq!(show.channel_name.as_deref(), Some("Creator"));
         assert_eq!(show.video_count_text.as_deref(), Some("7 episodes"));
-        assert_eq!(show.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/example/hqdefault.jpg"));
+        assert_eq!(show.thumbnail.as_deref(), Some("https://i.ytimg.com/vi_webp/example/hqdefault.webp"));
     }
 
     #[test]

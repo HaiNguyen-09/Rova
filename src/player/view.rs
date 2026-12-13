@@ -2065,13 +2065,7 @@ impl PlayerView {
             .when(has_captions, |d| {
                 d.child(
                     ctl_btn("c-cc", if caption_on { "captions" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
-                        let caption = this.player.read(cx).caption;
-                        if caption.is_some() {
-                            this.player.update(cx, |p, cx| p.set_caption(None, cx));
-                        } else {
-                            this.menu = Some(Menu::Captions);
-                            cx.notify();
-                        }
+                        this.player.update(cx, |p, cx| p.toggle_captions(cx));
                     })),
                 )
             })
@@ -2766,7 +2760,7 @@ impl PlayerView {
                 fn name<T: PartialEq>(list: &[(T, &'static str)], v: &T) -> String {
                     translate(list.iter().find(|(k, _)| k == v).map(|(_, l)| *l).unwrap_or("Custom")).to_string()
                 }
-                let font = CAPTION_FONTS.iter().find(|(k, _)| *k == s.caption_font).map(|(_, l)| *l).unwrap_or("Sans-serif");
+                let font = CAPTION_FONTS.iter().find(|(k, _)| *k == s.caption_font).map(|(_, l)| *l).unwrap_or("Roboto");
                 let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == s.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
                 let mut rows = vec![
                     (CapField::Font, "Font family", translate(font).to_string()),

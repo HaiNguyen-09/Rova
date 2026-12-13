@@ -95,6 +95,46 @@ pub fn pal(cx: &App) -> Pal {
     *cx.global::<Pal>()
 }
 
+/// Shadow color for text sitting on the ambient (blurred video) background.
+/// Light text gets a dark drop shadow; dark text gets a light one.
+pub fn text_shadow_color(p: Pal) -> Hsla {
+    if p.dark { hsla(0., 0., 0., 0.78) } else { hsla(0., 0., 1., 0.85) }
+}
+
+/// Higher-contrast secondary text color for text sitting over the ambient glow.
+pub fn ambient_text2(p: Pal) -> Hsla {
+    if p.dark { hsla(0., 0., 0.92, 0.92) } else { hsla(0., 0., 0.12, 0.9) }
+}
+
+/// Renders `fg` with a real glyph-shaped text drop shadow underneath when `enabled` is true.
+/// Font size, weight, and width are inherited from the outer element.
+pub fn shadowed_text(
+    text: String,
+    fg: impl IntoElement,
+    enabled: bool,
+    p: Pal,
+    clamp_lines: Option<usize>,
+    truncate: bool,
+) -> Div {
+    if !enabled {
+        return div().child(fg);
+    }
+    div()
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top(px(1.))
+                .left(px(0.))
+                .right_0()
+                .text_color(text_shadow_color(p))
+                .when(truncate, |d| d.truncate())
+                .when_some(clamp_lines, |d, n| d.text_ellipsis().line_clamp(n))
+                .child(text),
+        )
+        .child(div().relative().child(fg))
+}
+
 pub fn rem_size_for_scale(scale: f32) -> Pixels {
     px(16.0 * scale.clamp(0.75, 1.5))
 }

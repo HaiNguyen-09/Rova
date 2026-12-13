@@ -8,7 +8,7 @@ const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUE_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACTIVE: usize = 256;
-const MAX_LINE_LEN: usize = 40;
+const MAX_LINE_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cue {
@@ -496,28 +496,71 @@ fn wrap_points(text: &str) -> String {
     out
 }
 
+fn pad_cue_timings(cues: &mut [(u64, u64, String)], lead_ms: u64, trail_ms: u64) {
+    let orig_starts: Vec<u64> = cues.iter().map(|c| c.0).collect();
+    let mut prev_end = 0u64;
+    for i in 0..cues.len() {
+        let orig_start = cues[i].0;
+        let orig_end = cues[i].1;
+        let start = orig_start.saturating_sub(lead_ms).max(prev_end);
+        let max_end = orig_starts.get(i + 1).copied().unwrap_or(u64::MAX);
+        let end = orig_end.saturating_add(trail_ms).min(max_end).max(start);
+        cues[i].0 = start;
+        cues[i].1 = end;
+        prev_end = end;
+    }
+}
+
 /// Strip source geometry so mpv can wrap captions to fit the window.
 /// Return `None` for unsupported tracks.
 pub(super) fn render_webvtt(raw: &str) -> Option<String> {
     let frames = timeline(&parse_vtt(raw)?)?;
-    let mut out = String::from("WEBVTT\n\n");
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
     for pair in frames.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
         for text in visible(&a.normalized) {
             if text.trim().is_empty() { continue; }
             let text = wrap_points(&wrap_lines(text));
-            writeln!(
-                out,
-                "{} --> {}\n{}\n",
-                format_timestamp(a.ms),
-                format_timestamp(b.ms),
-                escape_payload(&text)
-            ).ok()?;
-            if out.len() > MAX_OUTPUT_BYTES { return None; }
+            cues.push((a.ms, b.ms, text));
         }
     }
+    pad_cue_timings(&mut cues, 1000, 1000);
+    let mut out = String::from("WEBVTT\n\n");
+    for (start, end, text) in cues {
+        let padded = text
+            .split('\n')
+            .map(|l| format!("\u{00A0}\u{00A0}{l}\u{00A0}\u{00A0}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        writeln!(
+            out,
+            "{} --> {}\n{}\n",
+            format_timestamp(start),
+            format_timestamp(end),
+            escape_payload(&padded)
+        ).ok()?;
+        if out.len() > MAX_OUTPUT_BYTES { return None; }
+    }
     Some(out)
+}
+
+#[cfg(test)]
+mod caption_timing_tests {
+    use super::pad_cue_timings;
+
+    #[test]
+    fn extends_cues_earlier_and_later_without_overlapping() {
+        let mut cues = vec![
+            (5_000, 7_000, "first".to_string()),
+            (7_500, 9_000, "second".to_string()),
+            (15_000, 17_000, "third".to_string()),
+        ];
+        pad_cue_timings(&mut cues, 1_000, 1_000);
+        assert_eq!(cues[0], (4_000, 7_500, "first".to_string()));
+        assert_eq!(cues[1], (7_500, 10_000, "second".to_string()));
+        assert_eq!(cues[2], (14_000, 18_000, "third".to_string()));
+    }
 }
 
 pub(super) fn write_http_response(

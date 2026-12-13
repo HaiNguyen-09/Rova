@@ -80,7 +80,10 @@ mod tests {
 
         crate::store::history_add(&VideoItem { id: vid.into(), title: "Secret".into(), ..Default::default() });
         crate::store::history_progress(vid, 42.0, 200.0);
-        assert!(crate::store::resume_position(vid).is_none());
+        assert_eq!(
+            crate::player::resume::resolve_saved_position(vid, 200.0, false),
+            crate::player::resume::InitialPlaybackPosition::StartFresh
+        );
 
         crate::store::search_history_add(q);
         assert!(!crate::store::search_history_merge_remote(q, 100));

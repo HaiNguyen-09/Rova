@@ -59,6 +59,27 @@ pub fn ambilight_active(
     }
 }
 
+/// Computes an overscanned `[start..end)` item range around the visible scroll viewport.
+fn visible_window(
+    total: usize,
+    scroll_y: f32,
+    list_top: f32,
+    vp_h: f32,
+    row_h: f32,
+    buffer_above: f32,
+    buffer_below: f32,
+    min_items: usize,
+) -> (usize, usize) {
+    if total == 0 || row_h <= 0.0 {
+        return (0, total);
+    }
+    let rel_top = (scroll_y - list_top - buffer_above).max(0.0);
+    let rel_bot = (scroll_y - list_top + vp_h + buffer_below).max(0.0);
+    let start = ((rel_top / row_h).floor() as usize).min(total);
+    let end = ((rel_bot / row_h).ceil() as usize).max(start + min_items).min(total);
+    (start, end)
+}
+
 /// Isolated Ambilight glow view so WatchPage never re-renders on every ambient tick.
 struct AmbilightView {
     player: Entity<Player>,
@@ -851,7 +872,18 @@ impl WatchPage {
             .flex_col()
             .gap_3()
             .pt_3()
-            .child(selectable_text(SharedString::from(format!("watch-title-{}", w.id)), title).text_xl().font_weight(FontWeight::BOLD).text_color(p.text))
+            .child(
+                crate::ui::shadowed_text(
+                    title.clone(),
+                    selectable_text(SharedString::from(format!("watch-title-{}", w.id)), title).text_color(p.text),
+                    amb_on,
+                    p,
+                    None,
+                    false,
+                )
+                .text_xl()
+                .font_weight(FontWeight::BOLD),
+            )
             .child(
                 div()
                     .flex()
@@ -897,13 +929,31 @@ impl WatchPage {
                                             .flex()
                                             .flex_col()
                                             .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("w-chan-name-{}", w.id)), w.channel.name.clone())),
+                                                crate::ui::shadowed_text(
+                                                    w.channel.name.clone(),
+                                                    div().text_color(p.text).child(gpui_kit::base::SelectableText::new(SharedString::from(format!("w-chan-name-{}", w.id)), w.channel.name.clone())),
+                                                    amb_on,
+                                                    p,
+                                                    None,
+                                                    false,
+                                                )
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD),
                                             )
-                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
+                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, t| {
+                                                let sub_color = if amb_on { crate::ui::ambient_text2(p) } else { p.text2 };
+                                                d.child(
+                                                    crate::ui::shadowed_text(
+                                                        t.clone(),
+                                                        div().text_color(sub_color).child(t),
+                                                        amb_on,
+                                                        p,
+                                                        None,
+                                                        false,
+                                                    )
+                                                    .text_xs(),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx))),
@@ -1551,6 +1601,21 @@ impl WatchPage {
                         .child(div().flex_1().min_w_0().child(self.render_comment(c, false, cx))),
                 );
             }
+        } else if data.comments.len() > 8 {
+            let ui = *cx.global::<UiState>();
+            let scroll_y = (-f32::from(self.scroll.offset().y)).max(0.0);
+            let vp_h = f32::from(ui.viewport.height).max(600.0);
+            let est_h = 110.0_f32;
+            let (start, end) = visible_window(data.comments.len(), scroll_y, 600.0, vp_h, est_h, 200.0, 300.0, 8);
+            if start > 0 {
+                col = col.child(div().h(px(start as f32 * est_h)));
+            }
+            for c in &data.comments[start..end] {
+                col = col.child(self.render_comment(c, false, cx));
+            }
+            if end < data.comments.len() {
+                col = col.child(div().h(px((data.comments.len() - end) as f32 * est_h)));
+            }
         } else {
             for c in &data.comments {
                 col = col.child(self.render_comment(c, false, cx));
@@ -1697,7 +1762,8 @@ impl WatchPage {
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
         let laid_out = !collapsed && self.queue_scroll.bounds().size.height > px(0.);
-        match queue_scroll_action(pos, self.queue_scrolled_to, laid_out, self.queue_scroll_pending) {
+        let scroll_action = queue_scroll_action(pos, self.queue_scrolled_to, laid_out, self.queue_scroll_pending);
+        match scroll_action {
             QueueScrollAction::ScrollTo(target) => {
                 self.queue_scrolled_to = pos;
                 // a row above the current one stays visible
@@ -1715,7 +1781,18 @@ impl WatchPage {
         let row_hover = Some(if p.dark { hsla(0., 0., 0., 0.25) } else { hsla(0., 0., 0., 0.08) });
         let queue_len = queue.len();
         if !collapsed {
-            for (i, v) in queue.iter().enumerate() {
+            let row_h = (width * 9 / 16) as f32 + 12.0;
+            let (start, end) = if queue_len > 8 && !matches!(scroll_action, QueueScrollAction::ScrollTo(_)) {
+                let q_y = (-f32::from(self.queue_scroll.offset().y)).max(0.0);
+                visible_window(queue_len, q_y, 0.0, 400.0, row_h, 120.0, 160.0, 6)
+            } else {
+                (0, queue_len)
+            };
+            if start > 0 {
+                list = list.child(div().h(px(start as f32 * row_h)));
+            }
+            for i in start..end {
+                let v = &queue[i];
                 let plc = pl.clone();
                 let page = cx.entity().downgrade();
                 let mut extra = Vec::new();
@@ -1758,6 +1835,7 @@ impl WatchPage {
                             thumb_size,
                             false,
                             row_hover,
+                            false,
                             Some(Arc::new(move |_, cx: &mut App| {
                                 let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
                                 plc.update(cx, |p, cx| {
@@ -1771,6 +1849,9 @@ impl WatchPage {
                             cx,
                         )),
                 );
+            }
+            if end < queue_len {
+                list = list.child(div().h(px((queue_len - end) as f32 * row_h)));
             }
         }
         let plc2 = pl.clone();
@@ -2042,11 +2123,30 @@ impl WatchPage {
         let width = s.up_next_thumbnail_width;
         let thumb_size = size(px(width as f32), px((width * 9 / 16) as f32));
         let mut col = div().flex().flex_col().gap_2();
+        let mut rows: Vec<&Item> = Vec::new();
         let mut shorts = Vec::new();
         for it in &w.related {
             match it {
                 Item::Video(v) if store::is_filtered(v, &s) => {}
                 Item::Video(v) if v.is_short => shorts.push(v.clone()),
+                Item::Video(_) | Item::Playlist(_) => rows.push(it),
+                Item::Channel(_) => {}
+            }
+        }
+        let row_h = (width * 9 / 16) as f32 + 16.0;
+        let (start, end) = if rows.len() > 6 {
+            let ui = *cx.global::<UiState>();
+            let scroll_y = (-f32::from(self.scroll.offset().y)).max(0.0);
+            let vp_h = f32::from(ui.viewport.height).max(600.0);
+            visible_window(rows.len(), scroll_y, 0.0, vp_h, row_h, 160.0, 240.0, 6)
+        } else {
+            (0, rows.len())
+        };
+        if start > 0 {
+            col = col.child(div().h(px(start as f32 * row_h)));
+        }
+        for it in &rows[start..end] {
+            match it {
                 Item::Video(v) => col = col.child(compact_row(v, thumb_size, false, None, Vec::new(), cx)),
                 Item::Playlist(pl) => {
                     let id = pl.id.clone();
@@ -2094,13 +2194,39 @@ impl WatchPage {
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).text_ellipsis().line_clamp(2).child(pl.title.clone()))
-                                    .when_some(pl.channel_name.clone(), |d, c| d.child(div().text_xs().text_color(p.text2).child(c))),
+                                    .child(
+                                        crate::ui::shadowed_text(
+                                            pl.title.clone(),
+                                            div().text_color(p.text).text_ellipsis().line_clamp(2).child(pl.title.clone()),
+                                            true,
+                                            p,
+                                            Some(2),
+                                            false,
+                                        )
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .when_some(pl.channel_name.clone(), |d, c| {
+                                        d.child(
+                                            crate::ui::shadowed_text(
+                                                c.clone(),
+                                                div().text_color(crate::ui::ambient_text2(p)).child(c),
+                                                true,
+                                                p,
+                                                None,
+                                                false,
+                                            )
+                                            .text_xs(),
+                                        )
+                                    }),
                             ),
                     );
                 }
-                Item::Channel(_) => {}
+                _ => {}
             }
+        }
+        if end < rows.len() {
+            col = col.child(div().h(px((rows.len() - end) as f32 * row_h)));
         }
         if !shorts.is_empty() && !s.hide_shorts {
             col = col.child(

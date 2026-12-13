@@ -51,7 +51,7 @@ pub enum KeyboardFeedback {
 }
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
-const BACK_CACHE_SIZE: &str = "16MiB";
+const BACK_CACHE_SIZE: &str = "8MiB";
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
@@ -547,9 +547,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-bytes", "16MiB"),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "20"),
+            ("demuxer-readahead-secs", "12"),
             ("cache-pause-initial", "no"),
             ("network-timeout", "10"),
             ("user-agent", ua),
@@ -558,8 +558,9 @@ impl Player {
             ("hr-seek", "yes"),
             ("force-seekable", "yes"),
             ("audio-client-name", "Rova"),
+            ("audio-fallback-to-null", "yes"),
             ("sub-font-size", "42"),
-            ("sub-border-size", "2.5"),
+            ("sub-border-size", "0"),
             ("sub-auto", "no"),
             ("osd-level", "0"),
             // software render path: convert colors only, never scale on the CPU
@@ -567,7 +568,7 @@ impl Player {
             ("zimg-scaler", "bilinear"),
             ("zimg-dither", "no"),
             ("zimg-threads", "2"),
-            ("vd-lavc-threads", "4"),
+            ("vd-lavc-threads", "2"),
             ("vd-lavc-fast", "yes"),
             ("sws-fast", "yes"),
             ("sws-scaler", "fast-bilinear"),
@@ -617,6 +618,7 @@ impl Player {
             Ok(m) => {
                 m.set_render_paused(!self.video_visible() || self.audio_only);
                 self.mpv = Some(m.clone());
+                self.apply_caption_style();
                 self.engine_generation += 1;
                 let generation = self.engine_generation;
                 cx.spawn(async move |this, cx| {
@@ -1453,7 +1455,8 @@ impl Player {
                         }
                         p.storyboard = info.storyboard.clone();
                         let endscreen = info.endscreen.clone();
-                        let is_live_or_short = info.is_live || p.video.as_ref().is_some_and(|v| v.is_short);
+                        let is_live = info.is_live;
+                        let is_live_or_short = is_live || p.video.as_ref().is_some_and(|v| v.is_short);
                         p.endscreen = Arc::new(endscreen);
                         if p.endscreen.is_empty() && !is_live_or_short {
                             p.load_endscreen(cx);
@@ -1462,9 +1465,13 @@ impl Player {
                         p.streams_fetched_at = Some(Instant::now());
                         // default caption
                         let s = store::settings_snapshot();
-                        let resume = start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten());
+                        let resume = start.or_else(|| {
+                            s.resume_playback
+                                .then(|| super::resume::resolve_saved_position(&id, p.duration, is_live).offset())
+                                .flatten()
+                        });
                         p.caption = if s.captions_enabled {
-                            p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
+                            p.streams.as_ref().and_then(|i| pick_caption_or_fallback(i, &s.captions_lang))
                         } else {
                             None
                         };
@@ -1666,11 +1673,11 @@ impl Player {
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
+        opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         if info.is_live {
             opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         } else {
-            opts.push("cache-secs=40".into());
+            opts.push("cache-secs=15".into());
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -1717,15 +1724,20 @@ impl Player {
     fn apply_caption_style(&self) {
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
+        mpv.set("sub-ass-override", "force");
         mpv.set("sub-font-size", &s.caption_size.to_string());
         mpv.set("sub-font", caption_font(&s.caption_font));
         mpv.set("sub-bold", "no");
+        mpv.set("sub-margin-x", "16");
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
+        mpv.set("sub-line-spacing", "0");
+        mpv.set("sub-scale", "1.0");
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
         if s.caption_background {
             mpv.set("sub-border-style", "background-box");
             mpv.set("sub-back-color", &mpv_color(s.caption_bg_color, s.caption_bg_opacity));
-            mpv.set("sub-border-size", "2");
+            mpv.set("sub-border-color", "#00000000");
+            mpv.set("sub-border-size", "3");
             mpv.set("sub-shadow-offset", "0");
         } else {
             mpv.set("sub-border-style", "outline-and-shadow");
@@ -1745,6 +1757,11 @@ impl Player {
     /// Re-applies the caption look after a caption setting changed.
     pub fn restyle_captions(&self) {
         self.apply_caption_style();
+        if self.caption.is_some() {
+            if let Some(mpv) = &self.mpv {
+                let _ = mpv.command(&["sub-reload"]);
+            }
+        }
     }
 
     /// Re-applies settings that affect the current playback.
@@ -1766,7 +1783,7 @@ impl Player {
             }
             let want_caps = s.captions_enabled;
             if want_caps {
-                let desired = self.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang));
+                let desired = self.streams.as_ref().and_then(|i| pick_caption_or_fallback(i, &s.captions_lang));
                 if desired != self.caption {
                     self.caption = desired;
                     self.apply_caption();
@@ -1826,7 +1843,7 @@ impl Player {
             let next = self
                 .streams
                 .as_ref()
-                .and_then(|i| pick_caption(i, &lang).or_else(|| (!i.captions.is_empty()).then_some(0)));
+                .and_then(|i| pick_caption_or_fallback(i, &lang));
             self.caption = next;
             self.apply_caption();
             if next.is_some() {
@@ -2001,7 +2018,13 @@ impl Player {
     pub fn set_paused(&mut self, p: bool, cx: &mut App) {
         if !p && store::settings_snapshot().resume_playback {
             if let Some(position) = self.updated_position_while_paused() {
-                self.seek_to(position);
+                // Cross-device progress uses the same rule as a fresh load: a
+                // position at or near the end must not drag playback there.
+                let is_live = self.streams.as_ref().is_some_and(|info| info.is_live)
+                    || self.video.as_ref().is_some_and(|v| v.is_live);
+                if let Some(position) = cross_device_seek(position, self.duration, is_live) {
+                    self.seek_to(position);
+                }
             }
         }
         if let Some(m) = &self.mpv {
@@ -2297,7 +2320,7 @@ impl Player {
     }
 
     fn streams_expired(&self) -> bool {
-        if self.streams_fetched_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4 * 3600 + 30 * 60)) {
+        if self.streams_fetched_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3 * 3600 + 30 * 60)) {
             return true;
         }
         let Some(info) = &self.streams else { return false };
@@ -2315,6 +2338,7 @@ impl Player {
         };
         info.hls_url.as_deref().is_some_and(url_expired)
             || info.video.first().is_some_and(|f| url_expired(&f.url))
+            || info.audio.first().is_some_and(|f| url_expired(&f.url))
             || info.muxed.first().is_some_and(|f| url_expired(&f.url))
     }
 
@@ -2968,10 +2992,24 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
     pick_for_lang(&info.captions, pref)
 }
 
+/// Picks `pref` when available, otherwise falls back to the video's original
+/// or first caption track so CC stays enabled across videos until turned off.
+fn pick_caption_or_fallback(info: &StreamInfo, pref: &str) -> Option<usize> {
+    pick_caption(info, pref)
+        .or_else(|| pick_caption(info, crate::locale::ORIGINAL_CAPTION_LANG))
+        .or_else(|| (!info.captions.is_empty()).then_some(0))
+}
+
 /// The font for a caption font choice. libass looks fonts up by name, and finds
 /// the nearest match when one isn't installed.
 /// Caption looks offered in Settings and in the player's Subtitles/CC options, as (value, label).
-pub const CAPTION_FONTS: &[(&str, &str)] = &[("sans", "Sans-serif"), ("serif", "Serif"), ("mono", "Monospace"), ("casual", "Casual")];
+pub const CAPTION_FONTS: &[(&str, &str)] = &[
+    ("roboto", "Roboto"),
+    ("sans", "Sans-serif"),
+    ("serif", "Serif"),
+    ("mono", "Monospace"),
+    ("casual", "Casual"),
+];
 pub const CAPTION_SIZES: &[(u32, &str)] = &[(30, "Small"), (40, "Medium"), (52, "Large"), (64, "Extra large")];
 pub const CAPTION_COLORS: &[(u32, &str)] = &[
     (0xFFFFFF, "White"),
@@ -2987,20 +3025,12 @@ pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
 
 pub fn caption_font(key: &str) -> &'static str {
-    if cfg!(windows) {
-        match key {
-            "serif" => "Georgia",
-            "mono" => "Consolas",
-            "casual" => "Comic Sans MS",
-            _ => "Segoe UI",
-        }
-    } else {
-        match key {
-            "serif" => "DejaVu Serif",
-            "mono" => "DejaVu Sans Mono",
-            "casual" => "Comic Neue",
-            _ => "DejaVu Sans",
-        }
+    match key {
+        "sans" => if cfg!(windows) { "Segoe UI" } else { "DejaVu Sans" },
+        "serif" => if cfg!(windows) { "Georgia" } else { "DejaVu Serif" },
+        "mono" => if cfg!(windows) { "Consolas" } else { "DejaVu Sans Mono" },
+        "casual" => if cfg!(windows) { "Comic Sans MS" } else { "Comic Neue" },
+        _ => "Roboto",
     }
 }
 
@@ -3015,6 +3045,17 @@ fn mpv_media_title_option(title: &str) -> String {
     format!("force-media-title=%{}%{title}", title.len())
 }
 
+/// Where to seek when another device's progress is picked up after a pause.
+/// The near-end rule applies here too, so a stale position cannot drag
+/// playback to the end a few seconds after it started.
+fn cross_device_seek(position: f64, duration: f64, is_live: bool) -> Option<f64> {
+    match super::resume::resolve_initial_position(position, duration, is_live) {
+        super::resume::InitialPlaybackPosition::Resume(position) => Some(position),
+        super::resume::InitialPlaybackPosition::StartFresh
+        | super::resume::InitialPlaybackPosition::StartBecauseNearEnd => None,
+    }
+}
+
 fn premature_eof(position: f64, duration: f64) -> bool {
     // libmpv can report EOF for truncated streams. Allow for the last frame's timestamp.
     position.is_finite()
@@ -3022,6 +3063,27 @@ fn premature_eof(position: f64, duration: f64) -> bool {
         && duration.is_finite()
         && duration > 0.0
         && duration - position > (duration * 0.02).clamp(1.0, 2.0)
+}
+
+#[cfg(test)]
+mod cross_device_seek_tests {
+    use super::cross_device_seek;
+
+    #[test]
+    fn a_near_end_position_never_drags_playback_to_the_end() {
+        // The bug: the saved position was at the end, the video restarted at
+        // 0:00, then an unpause picked the raw position up again.
+        assert_eq!(cross_device_seek(214.34, 214.37, false), None);
+        assert_eq!(cross_device_seek(57.0, 60.0, false), None);
+        assert_eq!(cross_device_seek(50.0, 60.0, false), Some(50.0));
+    }
+
+    #[test]
+    fn live_and_unknown_durations_are_handled_like_the_initial_load() {
+        assert_eq!(cross_device_seek(100.0, 214.37, true), None);
+        assert_eq!(cross_device_seek(100.0, 0.0, false), Some(100.0));
+        assert_eq!(cross_device_seek(0.0, 214.37, false), None);
+    }
 }
 
 #[cfg(test)]
@@ -3096,6 +3158,21 @@ mod caption_tests {
             ..Default::default()
         };
         assert_eq!(super::pick_caption(&en_info, "original"), Some(0));
+    }
+
+    #[test]
+    fn preserves_cc_on_videos_missing_preferred_language() {
+        let info = StreamInfo {
+            original_language: Some("vi".into()),
+            captions: vec![
+                CaptionTrack { lang: "vi".into(), name: "Vietnamese".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "fr".into(), name: "French".into(), url: String::new(), json3_url: None, auto: false },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(super::pick_caption_or_fallback(&info, "fr"), Some(1));
+        assert_eq!(super::pick_caption_or_fallback(&info, "ja"), Some(0));
+        assert_eq!(super::pick_caption_or_fallback(&StreamInfo::default(), "en"), None);
     }
 }
 
