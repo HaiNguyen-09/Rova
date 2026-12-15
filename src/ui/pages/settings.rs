@@ -770,6 +770,12 @@ impl SettingsPage {
             .child(row("Remember speed across videos", "", switch("rspeed", s.remember_speed, |s, v| s.remember_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
+            .child(row(
+                "Continue playing prompt",
+                "Pause playback after playing for a long time with no interaction",
+                switch("continue-playing", s.continue_watching_prompt, |s, v| s.continue_watching_prompt = v, cx),
+                cx,
+            ))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
@@ -1302,7 +1308,7 @@ impl SettingsPage {
     fn about(&self, cx: &mut Context<Self>) -> Div {
         let mpv = crate::player::mpv::available();
         card(cx)
-            .child(row("Rova", "Version 1.1", div(), cx))
+            .child(row("Rova", "Version 1.2", div(), cx))
             .child(row("Made by", "h_nguynn0", div(), cx))
             .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))

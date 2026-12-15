@@ -52,6 +52,7 @@ pub enum KeyboardFeedback {
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const BACK_CACHE_SIZE: &str = "8MiB";
+const CONTINUE_PROMPT_IDLE: Duration = Duration::from_secs(60 * 60);
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
@@ -158,6 +159,8 @@ pub struct Player {
     recovering_picture: bool,
     pub channel_id: Option<String>,
     pub last_activity: std::time::Instant,
+    /// True when playback was paused after playing a long time with no user interaction.
+    pub continue_prompt: bool,
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
@@ -378,6 +381,7 @@ impl Player {
             recovering_picture: false,
             channel_id: None,
             last_activity: std::time::Instant::now(),
+            continue_prompt: false,
             audio_track: None,
             show_stats: false,
         }
@@ -412,6 +416,12 @@ impl Player {
             && !self.window_hidden
             && !self.window_ambient_hidden
             && self.on_watch_page
+    }
+
+    /// Records user interaction so the "Continue playing?" idle timer resets.
+    pub fn note_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.continue_prompt = false;
     }
 
     pub(crate) fn set_window_ambient_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -816,6 +826,16 @@ impl Player {
                             if !self.recover_stalled_picture(cx) {
                                 self.on_time(cx);
                             }
+                            if !self.paused
+                                && !self.eof
+                                && !self.loading
+                                && !self.continue_prompt
+                                && store::settings_snapshot().continue_watching_prompt
+                                && self.last_activity.elapsed() >= CONTINUE_PROMPT_IDLE
+                            {
+                                self.continue_prompt = true;
+                                self.set_paused(true, cx);
+                            }
                         }
                     }
                     ("duration", PropValue::Double(d)) => self.duration = d,
@@ -950,7 +970,14 @@ impl Player {
             return;
         }
         self.finish_playback_history();
-        if store::settings_snapshot().autoplay_next {
+        let s = store::settings_snapshot();
+        if s.autoplay_next {
+            if s.continue_watching_prompt && self.last_activity.elapsed() >= CONTINUE_PROMPT_IDLE {
+                self.continue_prompt = true;
+                cx.notify();
+                self.sync_idle(cx);
+                return;
+            }
             if let Some(pos) = self.queue_pos {
                 if pos + 1 < self.queue.len() {
                     self.play_queue_index(pos + 1, cx);
@@ -1767,6 +1794,9 @@ impl Player {
     /// Re-applies settings that affect the current playback.
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
         let s = store::settings_snapshot();
+        if !s.continue_watching_prompt {
+            self.continue_prompt = false;
+        }
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
             let hw_mode = if cfg!(windows) { "d3d11va-copy,auto-copy" } else { "auto-copy" };
@@ -1815,6 +1845,7 @@ impl Player {
     }
 
     pub fn set_caption(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
+        self.note_activity();
         self.caption = idx;
         self.apply_caption();
         if let Some(i) = idx {
@@ -1834,6 +1865,7 @@ impl Player {
     /// Toggles captions on/off (for the `C` shortcut) without overwriting `captions_lang`
     /// so `"original"` stays intact.
     pub fn toggle_captions(&mut self, cx: &mut Context<Self>) {
+        self.note_activity();
         if self.caption.is_some() {
             self.caption = None;
             self.apply_caption();
@@ -1872,6 +1904,7 @@ impl Player {
     }
 
     pub fn set_quality(&mut self, q: u32, cx: &mut Context<Self>) {
+        self.note_activity();
         if q > 0 && store::settings_snapshot().remember_quality {
             store::update_settings(|s| s.default_quality = q);
         }
@@ -2016,6 +2049,9 @@ impl Player {
     }
 
     pub fn set_paused(&mut self, p: bool, cx: &mut App) {
+        if !p {
+            self.note_activity();
+        }
         if !p && store::settings_snapshot().resume_playback {
             if let Some(position) = self.updated_position_while_paused() {
                 // Cross-device progress uses the same rule as a fresh load: a
@@ -2081,10 +2117,12 @@ impl Player {
     }
 
     pub fn seek_to(&mut self, t: f64) {
+        self.note_activity();
         self.seek(t, "absolute+exact");
     }
 
     pub fn seek_interactive(&mut self, t: f64) {
+        self.note_activity();
         let from = self.time;
         self.seek_interactive_from(t, from);
     }
@@ -2242,6 +2280,7 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, v: f64) {
+        self.note_activity();
         self.set_volume_live(v);
         self.save_volume();
     }
@@ -2310,6 +2349,7 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, s: f64) {
+        self.note_activity();
         let s = (s * 100.0).round() / 100.0;
         let s = s.clamp(0.25, 4.0);
         self.boost = None;

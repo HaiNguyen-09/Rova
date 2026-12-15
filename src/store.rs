@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 168;
 pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (208, "Large")];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     // Appearance
@@ -47,6 +47,7 @@ pub struct Settings {
     pub remember_speed: bool,
     pub last_speed: Option<f64>,
     pub autoplay_next: bool,
+    pub continue_watching_prompt: bool,
     pub resume_playback: bool,
     pub volume: f64,
     pub hwdec: bool,
@@ -213,6 +214,7 @@ impl Default for Settings {
             remember_speed: true,
             last_speed: None,
             autoplay_next: true,
+            continue_watching_prompt: true,
             resume_playback: true,
             volume: 80.0,
             hwdec: true,
@@ -373,17 +375,24 @@ pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
 }
 
 fn write_settings_file(s: &Settings) -> Result<()> {
+    use std::io::Write;
     let path = settings_file();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = serde_json::to_vec_pretty(s)?;
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+    let wrote_tmp = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(&bytes)?;
+        f.sync_data()
+    });
+    if wrote_tmp.is_ok() && std::fs::rename(&tmp, &path).is_ok() {
         return Ok(());
     }
     let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&path, &bytes)?;
+    let mut f = std::fs::File::create(&path)?;
+    f.write_all(&bytes)?;
+    f.sync_data()?;
     Ok(())
 }
 
@@ -498,8 +507,12 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     // can't both start from the same old copy and drop one of them
     static WRITE: Mutex<()> = Mutex::new(());
     let _w = WRITE.lock();
-    let mut s = (*settings_snapshot()).clone();
+    let prev = settings_snapshot();
+    let mut s = (*prev).clone();
     f(&mut s);
+    if s == *prev {
+        return;
+    }
     let arc = Arc::new(s);
     {
         let mut current = settings_lock().write();
@@ -511,8 +524,8 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     if let Err(e) = write_settings_file(&arc) {
         eprintln!("streamtube: could not write settings.json: {e}");
     }
-    if cfg!(test) || persist_worker().lock().send(PersistJob::Settings(arc.clone())).is_err() {
-        let _ = save_setting_json("settings", &*arc);
+    if let Err(e) = save_setting_json("settings", &*arc) {
+        eprintln!("streamtube: could not save settings to db: {e}");
     }
 }
 
@@ -1833,6 +1846,18 @@ mod settings_tests {
         assert_eq!(reloaded.caption_font, "serif");
         assert_eq!(reloaded.caption_size, 52);
         assert!(!reloaded.caption_background);
+    }
+
+    #[test]
+    fn continue_watching_defaults_true_and_noop_update_skips_redundant_save() {
+        init();
+        assert!(Settings::default().continue_watching_prompt);
+        update_settings(|s| s.continue_watching_prompt = false);
+        assert!(!load_settings().continue_watching_prompt);
+        // No-op update keeps the stored settings untouched.
+        update_settings(|_| {});
+        assert!(!load_settings().continue_watching_prompt);
+        update_settings(|s| s.continue_watching_prompt = true);
     }
 
     #[test]

@@ -296,6 +296,11 @@ impl PlayerView {
         let hide = Duration::from_millis(store::settings_snapshot().controls_hide_ms.max(800));
         let now = Instant::now();
         self.show_until = now + hide;
+        self.player.update(cx, |p, _| {
+            if !p.continue_prompt {
+                p.last_activity = now;
+            }
+        });
         let reveal = !self.controls_shown;
         if reveal {
             cx.notify();
@@ -1009,6 +1014,72 @@ impl Render for PlayerView {
 
         if self.player.read(cx).show_stats {
             root = root.child(self.render_stats(cx));
+        }
+        if !mini && self.player.read(cx).continue_prompt {
+            root = root.child(
+                div()
+                    .id("continue-playing-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0., 0., 0., 0.55))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .px_6()
+                            .py_4()
+                            .rounded_xl()
+                            .bg(hsla(0., 0., 0.11, 0.94))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(white())
+                                    .child(translate("Video paused. Continue playing?")),
+                            )
+                            .child(
+                                div()
+                                    .id("continue-playing-yes")
+                                    .px_5()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(rgb(0x3ea6ff))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0f0f0f))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x65b8ff)))
+                                    .child(translate("Yes"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.player.update(cx, |p, cx| {
+                                            p.note_activity();
+                                            if p.eof {
+                                                if let Some(pos) = p.queue_pos {
+                                                    if pos + 1 < p.queue.len() {
+                                                        p.play_queue_index(pos + 1, cx);
+                                                        return;
+                                                    } else if p.loop_queue && !p.queue.is_empty() {
+                                                        p.play_queue_index(0, cx);
+                                                        return;
+                                                    }
+                                                }
+                                                p.seek_to(0.0);
+                                            }
+                                            p.set_paused(false, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
         }
         if !show {
             // the controls faded out under a still pointer: no hover-out comes for them
