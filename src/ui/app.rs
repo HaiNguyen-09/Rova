@@ -535,7 +535,9 @@ pub fn open_sign_in(_window: &mut Window, cx: &mut App) {
 }
 
 pub fn sign_out(cx: &mut App) {
-    crate::api::auth::sign_out();
+    if let Some(key) = crate::api::auth::sign_out() {
+        crate::store::clear_profile_history(&key);
+    }
     let remaining = crate::api::auth::stored_account();
     if remaining.is_none() {
         crate::store::clear_account_data();
@@ -1371,6 +1373,7 @@ impl AppView {
         self.sidebar_cache = None;
         self.history_suggestions.clear();
         self.suggestions.clear();
+        cx.set_global(crate::ui::cards::Watched(store::progress_map()));
         for tab in &mut self.tabs {
             tab.page = None;
         }
@@ -1839,18 +1842,13 @@ impl AppView {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
                 .pt_2()
                 .child(
                     pill("sw-add", Some("plus"), "Add account", cx)
                         .bg(p.link)
                         .text_color(white())
                         .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx))),
-                )
-                .child(pill("sw-close", None, "Close", cx).on_click(cx.listener(|this, _, _, cx| {
-                    this.dialog = None;
-                    cx.notify();
-                }))),
+                ),
         );
         col.into_any_element()
     }

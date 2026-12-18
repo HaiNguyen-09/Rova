@@ -214,15 +214,34 @@ fn accounts_store() -> &'static Mutex<AccountStore> {
     })
 }
 
+static STATE: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
+static ACTIVE_HISTORY_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn update_active_history_key(active: Option<&Stored>) {
+    let key = active
+        .filter(|s| !s.refresh_token.is_empty())
+        .and_then(|s| s.history_key)
+        .unwrap_or(0);
+    ACTIVE_HISTORY_KEY.store(key, std::sync::atomic::Ordering::Release);
+}
+
 fn state() -> &'static Mutex<Option<Stored>> {
-    static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
-    let _ = accounts_store();
-    S.get_or_init(|| Mutex::new(accounts_store().lock().active_entry().cloned()))
+    STATE.get_or_init(|| {
+        let active = accounts_store().lock().active_entry().cloned();
+        update_active_history_key(active.as_ref());
+        Mutex::new(active)
+    })
 }
 
 fn sync_active_to_state(store: &AccountStore) {
     persist_store(store);
-    *state().lock() = store.active_entry().cloned();
+    let next = store.active_entry().cloned();
+    update_active_history_key(next.as_ref());
+    if let Some(s) = STATE.get() {
+        *s.lock() = next;
+    } else {
+        let _ = STATE.set(Mutex::new(next));
+    }
 }
 
 pub fn saved_accounts() -> Vec<SavedAccount> {
@@ -254,6 +273,19 @@ pub fn signed_in() -> bool {
     !crate::incognito::active() && has_stored_account()
 }
 
+pub fn active_profile_key() -> String {
+    if crate::incognito::active() {
+        return "guest".to_string();
+    }
+    if STATE.get().is_none() {
+        let _ = state();
+    }
+    match ACTIVE_HISTORY_KEY.load(std::sync::atomic::Ordering::Acquire) {
+        0 => "guest".to_string(),
+        k => format!("acc:{k:016x}"),
+    }
+}
+
 pub(crate) fn session_identity() -> Option<Arc<()>> {
     if crate::incognito::active() {
         return None;
@@ -276,9 +308,10 @@ pub fn account() -> Option<Account> {
     stored_account()
 }
 
-pub fn sign_out() {
+pub fn sign_out() -> Option<String> {
     crate::incognito::set(false);
     let mut store = accounts_store().lock();
+    let removed_key = store.active_entry().and_then(|e| e.history_key).map(|k| format!("acc:{k:016x}"));
     store.remove_active();
     sync_active_to_state(&store);
     drop(store);
@@ -287,6 +320,7 @@ pub fn sign_out() {
     crate::api::web::disconnect();
     crate::api::web::sweep_cookie_files();
     crate::api::streams::clear_cache();
+    removed_key
 }
 
 fn oauth_post(url: &str, body: Value) -> Result<(u16, Value)> {
@@ -1114,5 +1148,11 @@ mod account_switch_tests {
         let next = store.remove_active().unwrap();
         assert_eq!(next.account.unwrap().name, "Bob");
         assert_eq!(store.saved_list().len(), 1);
+    }
+
+    #[test]
+    fn active_profile_key_does_not_deadlock_while_state_lock_is_held() {
+        let _guard = super::state().lock();
+        let _ = super::active_profile_key();
     }
 }

@@ -1,68 +1,84 @@
 <p align="center">
-  <img src="assets/logo/union.svg" alt="Rova" width="96">
+  <img src="assets/logo/256.png" alt="Rova" width="88">
 </p>
 
 <h1 align="center">Rova</h1>
 
 <p align="center">
-  A fast, native YouTube desktop client for Windows, written in Rust.<br>
-  No browser, no ads, no tracking. SponsorBlock, DeArrow, Return YouTube Dislike, and Ambient Light built in.
+  A fast, native YouTube desktop client for Windows built with Rust.<br>
+  No browser tabs, no ads, no tracking — with Ambient Light, SponsorBlock, DeArrow, Return YouTube Dislike, and built-in downloading.
 </p>
 
 <p align="center">
-  <a href="#what-it-does">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#features">Features</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#building">Building</a> ·
+  <a href="#contributing">Contributing</a> ·
   <a href="#credits">Credits</a>
 </p>
 
-> Forked from [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**.<br>
-> StreamTube Desktop is cool but too much bug so i fixed most of it.<br>
-> Built and fixed with **Gemini 4 Neon Medium**.
-> Note that some StreamTube files still here, maybe linuxes too but i dont think it will work 100%.
+> Forked from [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**, extensively fixed, redesigned, and tuned for Windows.
 
-## Why
+---
 
-Rova brings YouTube to the desktop without keeping a browser tab open, and without ads, autoplaying clutter, or gigabyte-scale Electron memory usage. The UI is GPU-rendered with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), typography uses **Google Sans**, and video playback runs directly through **libmpv**.
+## Screenshots
 
-## What it does
+### Home Page
+Clean 4-column grid, redesigned full-height sidebar with Material Symbols Rounded icons, and topic filter chips.
 
-**No ads, anywhere**
-- Plays video streams directly through libmpv — no pre-roll, mid-roll, or overlay ads
-- No promoted cards or sponsored clutter in feeds, search, or Shorts
-- Built-in **SponsorBlock** skips sponsor segments, intros, outros, and self-promotions automatically
+![Rova Home Page](assets/showcase/home.png)
 
-**Watching & Player**
-- **Ambient Light**: real-time spatial glow behind the player
-- **Picture-in-Picture**: always-on-top PiP window
-- **Tabs & Queue**: multi-tab browsing with independent tab playback, playlists/Mixes as a collapsible queue
+### Live Stream & Ambient Light
+Real-time **Ambient Light** behind the player alongside a translucent **Live Chat** panel with Top/All filtering.
 
-**Your data & Downloads**
-- Works locally without an account, or sign in with Google for your Home feed, subscriptions, playlists, and synced watch history
-- Local SQLite storage for history, watch later, favorites, and playlists, with Takeout/NewPipe/FreeTube/OPML import & export
-- Built-in **yt-dlp** + **FFmpeg** download manager for video and audio in any quality
+![Rova Live Stream with Ambient Light](assets/showcase/live-ambient.png)
 
-**Looks the way you like**
-- Dark, light, or follow theme with custom accent colors
-- Optional borderless video mode, translucent Ambilight-matched title bar and drawer, and smooth scrollbars
+### Playlist Queue & Ambient Light
+Seamless playlist playback with a collapsible queue panel, **Oswald** watch-page titles, and color-matched ambient glow.
 
-## Performance
+![Rova Playlist Queue with Ambient Light](assets/showcase/playlist-ambient.png)
 
-Rova 1.0 versus `youtube.com` in Microsoft Edge / Firefox on Windows, playing 1080p video (with Ambient Light enabled in Rova):
+### Low Memory & Borderless PiP
+Running a video with Ambient Light **plus** a borderless Picture-in-Picture window on Windows (`i5-1135G7`, `8 GB RAM`):
 
-| | youtube.com in Edge / Firefox | Rova 1.0 (1080p + Ambient Light) |
-|---|---|---|
-| Processes | 11–12 | **1** |
-| RAM, playing 1080p | ~1,193–1,203 MB | **~476 MB** |
-| Ram, idle | ~800-1.3 MB | **~452 MB** |
+![Rova RAM Usage and Borderless PiP](assets/showcase/ram-pip.png)
 
-wao idle and playing 20mb difference, it shouldnt be there...
+---
+
+## Features
+
+**Ad-Free Native Playback**
+- Plays streams directly through **libmpv** — no pre-roll, mid-roll, or overlay ads
+- Built-in **SponsorBlock** automatically skips sponsors, intros, outros, and self-promotions
+- Built-in **DeArrow** and **Return YouTube Dislike** support
+- Optional **Audio only** mode with seamless native **Loop** playback
+
+**Player & Controls**
+- **Ambient Light**: real-time blurred color glow around the video player
+- **Borderless Picture-in-Picture**: always-on-top floating PiP window with hover-only controls
+- **Arrow-key seek pill**: shows directly on the progress bar dot in progress-bar-only mode
+- **Media keys**: full Windows Play/Pause and Previous/Next track key support
+
+**Navigation & Profiles**
+- **Multi-tab browsing** with independent tab playback and **per-tab search bar state**
+- **Multi-account switcher** with manual browser sign-in and isolated watch history, `"On this device"` history, and search history per account (plus **Guest** mode)
+- **Dark, light, and system themes** with customizable accent colors and GPU-blurred translucent sidebar
+
+**Downloads & Data**
+- Built-in **yt-dlp** + **FFmpeg** download manager (1080p, 4K, MP4, or audio-only) running in the background at below-normal CPU priority, exporting only the final video file into your Downloads folder
+- Local **SQLite** storage for history, playlists, Watch Later, and Favorites
+- Supports **Google Takeout / NewPipe / FreeTube / OPML** import & export
+
+---
 
 ## Building
 
-Requirements:
+### Requirements
 - **Rust 1.85+** (2024 edition) via [rustup.rs](https://rustup.rs)
 - **libmpv**: download `mpv-dev-x86_64` from [shinchiro's mpv builds](https://github.com/shinchiro/mpv-winbuild-cmake/releases) and place `libmpv-2.dll` in `third_party/mpv/`
+
+### Build from source
 
 ```powershell
 git clone https://github.com/HaiNguyen-09/Rova.git
@@ -70,31 +86,39 @@ cd Rova
 cargo build --release
 ```
 
-The executable is built at `target\release\rova.exe` (place `libmpv-2.dll` beside it to run standalone).
+The standalone executable is built at `target\release\rova.exe` (keep `libmpv-2.dll` next to it).
 
-To package the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+### Build the Windows installer
+
+Using [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0 installer\rova.iss
+ISCC.exe installer\rova.iss
 ```
 
-## Project layout
+The installer is generated at `dist\Rova-1.3-setup.exe`.
 
-```text
-src/
-  api/       Innertube client, stream extraction, sign-in, SponsorBlock/DeArrow/RYD
-  player/    libmpv binding, playback controller, player UI, local stream proxy
-  ui/        app shell, pages (home, watch, shorts, settings, ...), cards, PiP window
-  feed.rs    local subscription feed
-  import.rs  Takeout / NewPipe / FreeTube / OPML import
-  store.rs   SQLite storage
-```
+---
+
+## My goal in the future
+
+- Fix Download problems
+- Make UI easier to use
+- Fix more problems.
+- Add Linux support (if someone pull request at me - current no notivation)
+
+---
+
+## Contributing
+
+Contributions, bug reports, and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+---
 
 ## Credits
 
 - Original project: [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**
-- AI pair-programming & fixes: **Gemini 4 Neon Medium**
-- Powered by [mpv](https://mpv.io), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), [Return YouTube Dislike](https://returnyoutubedislike.com), [GPUI](https://www.gpui.rs), [FFmpeg](https://ffmpeg.org), and [Ambient Light](#what-it-does)
+- Powered by [mpv](https://mpv.io), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org), [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), [Return YouTube Dislike](https://returnyoutubedislike.com), [GPUI](https://www.gpui.rs), and [Ambient Light](#features)
 
 Independent project; not affiliated with or endorsed by YouTube or Google.
 

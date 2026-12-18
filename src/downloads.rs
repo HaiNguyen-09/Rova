@@ -117,52 +117,70 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
     let fmt = format.unwrap_or_else(|| store::settings_snapshot().download_format.clone());
     // without yt-dlp only 360p (one combined stream) or audio can be saved
     let transcript = TRANSCRIPTS.iter().any(|(format, _)| *format == fmt);
-    if !transcript && fmt != "audio" && fmt != "single" && streams::ytdlp_path().is_none() {
-        if YTDLP_FETCHING.load(Ordering::SeqCst) {
-            PENDING.lock().push((video, Some(fmt)));
-            return;
-        }
-        let v2 = video.clone();
-        crate::ui::toast_with_actions(
-            cx,
-            translate("Higher quality downloads use yt-dlp"),
-            vec![
-                (
-                    tf!("Get yt-dlp ({0})", YTDLP_SIZE).into(),
-                    Arc::new(move |_, cx: &mut App| {
-                        PENDING.lock().push((video.clone(), Some(fmt.clone())));
-                        fetch_ytdlp(cx);
-                    }),
-                ),
-                (translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))),
-            ],
-        );
+    if !transcript && fmt != "audio" && fmt != "single" {
+        cx.spawn(async move |cx| {
+            let (has_ytdlp, has_ffmpeg) = crate::ui::blocking(|| (streams::ytdlp_path().is_some(), ffmpeg_path().is_some())).await;
+            let _ = cx.update(|cx| {
+                if !has_ytdlp {
+                    if YTDLP_FETCHING.load(Ordering::SeqCst) {
+                        PENDING.lock().push((video, Some(fmt)));
+                        return;
+                    }
+                    let v2 = video.clone();
+                    crate::ui::toast_with_actions(
+                        cx,
+                        translate("Higher quality downloads use yt-dlp"),
+                        vec![
+                            (
+                                tf!("Get yt-dlp ({0})", YTDLP_SIZE).into(),
+                                Arc::new(move |_, cx: &mut App| {
+                                    PENDING.lock().push((video.clone(), Some(fmt.clone())));
+                                    fetch_ytdlp(cx);
+                                }),
+                            ),
+                            (translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))),
+                        ],
+                    );
+                    return;
+                }
+                if ffmpeg_path_missing(has_ffmpeg) {
+                    if FFMPEG_FETCHING.load(Ordering::SeqCst) {
+                        // queued behind the FFmpeg download
+                        PENDING.lock().push((video, Some(fmt)));
+                        return;
+                    }
+                    let v2 = video.clone();
+                    crate::ui::toast_with_actions(
+                        cx,
+                        translate("Videos above 360p need FFmpeg to join video and audio"),
+                        vec![
+                            (
+                                tf!("Get FFmpeg ({0})", FFMPEG_SIZE).into(),
+                                Arc::new(move |_, cx: &mut App| {
+                                    PENDING.lock().push((video.clone(), Some(fmt.clone())));
+                                    fetch_ffmpeg(cx);
+                                }),
+                            ),
+                            (translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))),
+                        ],
+                    );
+                    return;
+                }
+                enqueue_job(video, fmt, track, cx);
+            });
+        })
+        .detach();
         return;
     }
-    // separate video + audio streams need FFmpeg to be joined into one file
-    if !transcript && fmt != "audio" && fmt != "single" && streams::ytdlp_path().is_some() && ffmpeg_path().is_none() {
-        if FFMPEG_FETCHING.load(Ordering::SeqCst) {
-            // queued behind the FFmpeg download
-            PENDING.lock().push((video, Some(fmt)));
-            return;
-        }
-        let v2 = video.clone();
-        crate::ui::toast_with_actions(
-            cx,
-            translate("Videos above 360p need FFmpeg to join video and audio"),
-            vec![
-                (
-                    tf!("Get FFmpeg ({0})", FFMPEG_SIZE).into(),
-                    Arc::new(move |_, cx: &mut App| {
-                        PENDING.lock().push((video.clone(), Some(fmt.clone())));
-                        fetch_ffmpeg(cx);
-                    }),
-                ),
-                (translate("Download 360p").into(), Arc::new(move |_, cx: &mut App| start(v2.clone(), Some("single".into()), cx))),
-            ],
-        );
-        return;
-    }
+    enqueue_job(video, fmt, track, cx);
+}
+
+#[inline]
+fn ffmpeg_path_missing(has_ffmpeg: bool) -> bool {
+    !has_ffmpeg
+}
+
+fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>, cx: &mut App) {
     let d = cx.default_global::<Downloads>();
     d.next += 1;
     let job = Job {
@@ -241,7 +259,7 @@ fn ensure_ticking(cx: &mut App) {
     cx.default_global::<Downloads>().ticking = true;
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
             let active = cx
                 .update(|cx| {
                     cx.refresh_windows();
@@ -383,7 +401,26 @@ pub const YTDLP_IOS: &str = "youtube:player_client=ios,android;formats=missing_p
 /// Whether a failed yt-dlp run is worth retrying through the iOS client.
 pub fn retry_with_ios(err: &str) -> bool {
     let e = err.to_lowercase();
-    !e.contains("cancelled") && (e.contains("not available") || e.contains("unavailable") || e.contains("requested format") || e.contains("reloaded"))
+    !e.contains("cancelled") && (e.contains("403") || e.contains("not available") || e.contains("unavailable") || e.contains("requested format") || e.contains("reloaded"))
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hide_window_low_priority(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (0x0800_0000) | BELOW_NORMAL_PRIORITY_CLASS (0x0000_4000)
+        cmd.creation_flags(0x0800_4000);
+    }
+    #[cfg(not(windows))]
+    hide_window(cmd);
 }
 
 /// `name`: the file name without extension, when the URL isn't a YouTube page
@@ -413,13 +450,28 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
             cmd.arg(flag);
         }
         // --print makes yt-dlp quiet, so progress is asked for explicitly in a fixed format.
-        // Fragments and chunks download in parallel, which is much faster than one stream.
-        cmd.args(["--newline", "--no-warnings", "--no-playlist", "--progress", "--progress-delta", "0.4"])
+        // Put intermediate/part streams in an isolated temp folder under data_dir so only the final video goes to `dir`.
+        static DL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let tmp_dir = store::data_dir().join("dl-tmp").join(format!("run-{}", DL_TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let _tmp_guard = TempDirGuard(tmp_dir.clone());
+        let abs_dir = if dir.is_relative() {
+            std::env::current_dir().map(|c| c.join(dir)).unwrap_or_else(|_| dir.to_path_buf())
+        } else {
+            dir.to_path_buf()
+        };
+        cmd.args(["--newline", "--no-warnings", "--no-playlist", "--progress", "--progress-delta", "0.5"])
+            .args(["--no-cache-dir", "--no-write-subs", "--no-write-auto-subs", "--no-write-thumbnail", "--no-write-info-json", "--no-write-description", "--no-write-comments"])
             .args(["--progress-template", "download:[dl] %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"])
-            .args(["-N", "8", "--http-chunk-size", "10M", "-f", fmt, "-o"])
+            .args(["-N", "3", "--http-chunk-size", "10M", "-f", fmt])
+            .arg("-P")
+            .arg(format!("temp:{}", tmp_dir.display()))
+            .arg("-P")
+            .arg(format!("home:{}", abs_dir.display()))
+            .arg("-o")
             .arg(match name {
-                Some(n) => dir.join(format!("{n}.%(ext)s")),
-                None => dir.join("%(title).150B [%(id)s].%(ext)s"),
+                Some(n) => format!("{n}.%(ext)s"),
+                None => "%(title).150B [%(id)s].%(ext)s".to_string(),
             })
             .args(["--print", "after_move:filepath"])
             .arg(url)
@@ -428,7 +480,7 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         if s.sponsorblock && ffmpeg_path().is_some() {
             cmd.args(["--sponsorblock-mark", "all"]);
         }
-        hide_window(&mut cmd);
+        hide_window_low_priority(&mut cmd);
         let mut child = cmd.spawn()?;
         progress(0.0, translate("Getting video info…"));
         let stdout = child.stdout.take().unwrap();
@@ -467,6 +519,11 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         let status = child.wait()?;
         let err = err_reader.join().unwrap_or_default();
         if !status.success() {
+            if !final_path.is_empty()
+                && std::path::Path::new(&final_path).metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+            {
+                return Ok(final_path);
+            }
             let last = err.lines().rev().find(|l| l.contains("ERROR")).or(err.lines().last()).unwrap_or("yt-dlp failed").to_string();
             if last.contains("confirm you") && last.contains("bot") {
                 anyhow::bail!("YouTube asked for a bot check. Turn on \"Use IPv4 only\" in Settings → Network, or update yt-dlp.");
