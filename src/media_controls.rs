@@ -43,8 +43,10 @@ impl Published {
         } else {
             MediaPlaybackStatus::Playing
         };
-        let next = player.queue_pos.is_some_and(|i| i + 1 < player.queue.len());
-        let previous = player.queue_pos.is_some_and(|i| i > 0);
+        let next = player.queue_pos.is_some_and(|i| i + 1 < player.queue.len())
+            || (player.loop_queue && !player.queue.is_empty())
+            || player.autoplay_next.is_some();
+        let previous = status != MediaPlaybackStatus::Closed;
         if self.playback != Some((status, next, previous)) {
             transport.SetIsEnabled(status != MediaPlaybackStatus::Closed)?;
             transport.SetIsPlayEnabled(status != MediaPlaybackStatus::Closed)?;
@@ -96,28 +98,35 @@ pub(crate) fn init(window: &Window, cx: &mut App) {
     }).detach();
     cx.spawn(async move |cx| {
         while let Some(button) = buttons.next().await {
-            let _ = cx.update(|cx| player(cx).update(cx, |p, cx| {
-                if p.video.is_none() {
+            let _ = cx.update(|cx| {
+                if player(cx).read(cx).video.is_none() {
                     return;
                 }
                 match button {
-                    Button::Play if p.eof => p.toggle_pause(cx),
-                    Button::Play => p.set_paused(false, cx),
-                    Button::Pause => p.set_paused(true, cx),
-                    Button::Next => {
-                        if let Some(index) = p.queue_pos.filter(|i| i + 1 < p.queue.len()) {
-                            p.play_queue_index(index + 1, cx);
+                    Button::Next | Button::Previous => {
+                        let pip = crate::ui::pip::handle(cx);
+                        if let Some(main) = cx.windows().into_iter().find(|w| Some(*w) != pip) {
+                            let _ = main.update(cx, |_, window, cx| match button {
+                                Button::Next => crate::ui::app::play_next(window, cx),
+                                Button::Previous => crate::ui::app::play_previous(window, cx),
+                                _ => {}
+                            });
                         }
                     }
-                    Button::Previous => {
-                        if let Some(index) = p.queue_pos.filter(|i| *i > 0) {
-                            p.play_queue_index(index - 1, cx);
-                        }
+                    Button::Play | Button::Pause => {
+                        player(cx).update(cx, |p, cx| {
+                            match button {
+                                Button::Play if p.eof => p.toggle_pause(cx),
+                                Button::Play => p.set_paused(false, cx),
+                                Button::Pause => p.set_paused(true, cx),
+                                _ => return,
+                            }
+                            cx.notify();
+                        });
                     }
-                    _ => return,
+                    _ => {}
                 }
-                cx.notify();
-            }));
+            });
         }
     }).detach();
     cx.on_app_quit(move |_| {

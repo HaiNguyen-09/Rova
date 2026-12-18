@@ -154,6 +154,8 @@ fn main() {
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-Medium.ttf")),
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-SemiBold.ttf")),
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-Bold.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Oswald-Regular.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Oswald-Medium.ttf")),
             ]);
             i18n::apply_component_locale();
             perf::mark("gpui_kit init");
@@ -176,6 +178,11 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),
+                window_background: if store::settings_snapshot().sidebar_blur {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 // GPUI draws an inactive window at most ~30 times a second by default, so a
                 // 60 fps video watched next to another app ran at half rate; frames are only
                 // drawn when something changed, so an idle background window still costs nothing

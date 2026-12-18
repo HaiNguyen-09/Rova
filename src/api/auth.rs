@@ -68,23 +68,178 @@ fn sign_in_url(user_code: &str) -> Url {
     url
 }
 
-fn state() -> &'static Mutex<Option<Stored>> {
-    static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let mut stored: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
-        if let Some(s) = stored.as_mut().filter(|s| s.history_key.is_none()) {
-            s.history_key = Some(rand::random());
-            persist(&stored);
-        }
-        Mutex::new(stored)
-    })
+#[derive(Clone, Debug)]
+pub struct SavedAccount {
+    pub key: String,
+    pub account: Account,
+    pub active: bool,
 }
 
-fn persist(s: &Option<Stored>) {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AccountStore {
+    active: Option<usize>,
+    accounts: Vec<Stored>,
+}
+
+impl AccountStore {
+    fn key_for(s: &Stored) -> String {
+        format!("{:016x}", s.history_key.unwrap_or(0))
+    }
+
+    fn same_account(a: &Account, b: &Account) -> bool {
+        match (a.handle.as_deref().filter(|h| !h.is_empty()), b.handle.as_deref().filter(|h| !h.is_empty())) {
+            (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+            _ => !a.name.is_empty() && a.name == b.name,
+        }
+    }
+
+    fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.accounts {
+            if entry.history_key.is_none() {
+                entry.history_key = Some(rand::random());
+                changed = true;
+            }
+        }
+        if let Some(i) = self.active {
+            if i >= self.accounts.len() {
+                self.active = (!self.accounts.is_empty()).then_some(0);
+                changed = true;
+            }
+        } else if !self.accounts.is_empty() {
+            self.active = Some(0);
+            changed = true;
+        }
+        changed
+    }
+
+    fn active_entry(&self) -> Option<&Stored> {
+        self.active.and_then(|i| self.accounts.get(i))
+    }
+
+    fn upsert_and_activate(&mut self, mut entry: Stored) -> Account {
+        let account = entry.account.clone().unwrap_or_default();
+        if let Some(idx) = self
+            .accounts
+            .iter()
+            .position(|existing| existing.account.as_ref().is_some_and(|acc| Self::same_account(acc, &account)))
+        {
+            if entry.history_key.is_none() {
+                entry.history_key = self.accounts[idx].history_key;
+            }
+            if entry.history_key.is_none() {
+                entry.history_key = Some(rand::random());
+            }
+            entry.session = Arc::new(());
+            self.accounts[idx] = entry;
+            self.active = Some(idx);
+        } else {
+            if entry.history_key.is_none() {
+                entry.history_key = Some(rand::random());
+            }
+            entry.session = Arc::new(());
+            self.accounts.push(entry);
+            self.active = Some(self.accounts.len() - 1);
+        }
+        account
+    }
+
+    fn switch_to(&mut self, key: &str) -> Option<Stored> {
+        let idx = self.accounts.iter().position(|s| Self::key_for(s) == key)?;
+        self.active = Some(idx);
+        self.accounts[idx].session = Arc::new(());
+        Some(self.accounts[idx].clone())
+    }
+
+    fn remove_active(&mut self) -> Option<Stored> {
+        let idx = self.active?;
+        if idx < self.accounts.len() {
+            self.accounts.remove(idx);
+        }
+        self.active = (!self.accounts.is_empty()).then_some(0);
+        if let Some(next_idx) = self.active {
+            self.accounts[next_idx].session = Arc::new(());
+        }
+        self.active_entry().cloned()
+    }
+
+    fn saved_list(&self) -> Vec<SavedAccount> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SavedAccount {
+                key: Self::key_for(s),
+                account: s.account.clone().unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() }),
+                active: self.active == Some(i),
+            })
+            .collect()
+    }
+}
+
+fn persist_active(s: &Option<Stored>) {
     match s {
         Some(v) => crate::store::kv_set("auth", &serde_json::to_string(v).unwrap_or_default()),
         None => crate::store::kv_set("auth", ""),
     }
+}
+
+fn persist_store(store: &AccountStore) {
+    crate::store::kv_set("auth_accounts", &serde_json::to_string(store).unwrap_or_default());
+    persist_active(&store.active_entry().cloned());
+}
+
+fn accounts_store() -> &'static Mutex<AccountStore> {
+    static A: std::sync::OnceLock<Mutex<AccountStore>> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let mut store: AccountStore = crate::store::kv_get("auth_accounts")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut migrated = store.normalize();
+        if store.accounts.is_empty() {
+            if let Some(mut legacy) = crate::store::kv_get("auth").and_then(|s| serde_json::from_str::<Stored>(&s).ok()) {
+                if !legacy.refresh_token.is_empty() {
+                    if legacy.history_key.is_none() {
+                        legacy.history_key = Some(rand::random());
+                    }
+                    store.accounts.push(legacy);
+                    store.active = Some(0);
+                    migrated = true;
+                }
+            }
+        }
+        if migrated {
+            persist_store(&store);
+        }
+        Mutex::new(store)
+    })
+}
+
+fn state() -> &'static Mutex<Option<Stored>> {
+    static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
+    let _ = accounts_store();
+    S.get_or_init(|| Mutex::new(accounts_store().lock().active_entry().cloned()))
+}
+
+fn sync_active_to_state(store: &AccountStore) {
+    persist_store(store);
+    *state().lock() = store.active_entry().cloned();
+}
+
+pub fn saved_accounts() -> Vec<SavedAccount> {
+    accounts_store().lock().saved_list()
+}
+
+pub fn switch_account(key: &str) -> Option<Account> {
+    crate::incognito::set(false);
+    let mut store = accounts_store().lock();
+    let switched = store.switch_to(key)?;
+    sync_active_to_state(&store);
+    drop(store);
+    avatar_cache().lock().clear();
+    crate::recommend::clear();
+    crate::api::web::disconnect();
+    crate::api::streams::clear_cache();
+    switched.account
 }
 
 pub fn has_stored_account() -> bool {
@@ -123,10 +278,10 @@ pub fn account() -> Option<Account> {
 
 pub fn sign_out() {
     crate::incognito::set(false);
-    let mut s = state().lock();
-    *s = None;
-    persist(&s);
-    drop(s);
+    let mut store = accounts_store().lock();
+    store.remove_active();
+    sync_active_to_state(&store);
+    drop(store);
     avatar_cache().lock().clear();
     crate::recommend::clear();
     crate::api::web::disconnect();
@@ -187,18 +342,21 @@ impl LoginGrant {
     /// Activate only after the caller confirms this sign-in attempt is still open.
     pub fn activate(self) -> Account {
         crate::incognito::set(false);
-        let mut active = state().lock();
-        *active = Some(Stored {
+        let mut store = accounts_store().lock();
+        let account = store.upsert_and_activate(Stored {
             access_token: self.access_token,
             refresh_token: self.refresh_token,
             expires_at: self.expires_at,
-            account: Some(self.account.clone()),
+            account: Some(self.account),
             session: Arc::new(()),
             history_key: Some(rand::random()),
         });
-        persist(&active);
+        sync_active_to_state(&store);
+        drop(store);
+        avatar_cache().lock().clear();
+        crate::recommend::clear();
         crate::api::streams::clear_cache();
-        self.account
+        account
     }
 }
 
@@ -260,19 +418,24 @@ fn access_token_for(cur: Stored) -> Option<String> {
     .ok()?;
     if let Some(tok) = v.get("access_token").and_then(Value::as_str) {
         let exp = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+        let mut store = accounts_store().lock();
         let mut s = state().lock();
         let st = s.as_mut().filter(|st| Arc::ptr_eq(&st.session, &cur.session))?;
         st.access_token = tok.to_string();
         st.expires_at = crate::api::json::now() + exp - 60;
-        persist(&s);
+        if let Some(entry) = store.accounts.iter_mut().find(|e| e.history_key == st.history_key) {
+            entry.access_token = st.access_token.clone();
+            entry.expires_at = st.expires_at;
+        }
+        persist_store(&store);
         return Some(tok.to_string());
     }
     // the grant was revoked from the Google account page
     if status == 400 || status == 401 {
-        let mut s = state().lock();
-        if s.as_ref().is_some_and(|st| Arc::ptr_eq(&st.session, &cur.session)) {
-            *s = None;
-            persist(&s);
+        let mut store = accounts_store().lock();
+        if store.active_entry().is_some_and(|st| st.history_key == cur.history_key) {
+            store.remove_active();
+            sync_active_to_state(&store);
         }
     }
     None
@@ -911,5 +1074,45 @@ mod account_switch_tests {
         let (remove, record) = plan_account_switch(None, "@me", &ids(&["UCa"]));
         assert!(remove.is_empty());
         assert_eq!(record.channels, ids(&["UCa"]));
+    }
+
+    #[test]
+    fn multi_account_store_preserves_and_switches_accounts() {
+        use super::{Account, AccountStore, Stored};
+        let mut store = AccountStore::default();
+        let a1 = Stored {
+            access_token: "t1".into(),
+            refresh_token: "r1".into(),
+            expires_at: 1000,
+            account: Some(Account { name: "Alice".into(), handle: Some("@alice".into()), avatar: None }),
+            history_key: Some(111),
+            ..Default::default()
+        };
+        let a2 = Stored {
+            access_token: "t2".into(),
+            refresh_token: "r2".into(),
+            expires_at: 2000,
+            account: Some(Account { name: "Bob".into(), handle: Some("@bob".into()), avatar: None }),
+            history_key: Some(222),
+            ..Default::default()
+        };
+        store.upsert_and_activate(a1);
+        store.upsert_and_activate(a2);
+        let list = store.saved_list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].account.name, "Alice");
+        assert!(!list[0].active);
+        assert_eq!(list[1].account.name, "Bob");
+        assert!(list[1].active);
+
+        let alice_key = list[0].key.clone();
+        let switched = store.switch_to(&alice_key).unwrap();
+        assert_eq!(switched.account.unwrap().name, "Alice");
+        assert!(store.saved_list()[0].active);
+        assert!(!store.saved_list()[1].active);
+
+        let next = store.remove_active().unwrap();
+        assert_eq!(next.account.unwrap().name, "Bob");
+        assert_eq!(store.saved_list().len(), 1);
     }
 }

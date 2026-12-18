@@ -718,6 +718,12 @@ impl SettingsPage {
                 switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
                 cx,
             ))
+            .child(row(
+                "Sidebar blur",
+                "Translucent blurred sidebar background (70% opacity when on, 100% opaque when off)",
+                switch("sidebar-blur", s.sidebar_blur, |s, v| s.sidebar_blur = v, cx),
+                cx,
+            ))
             .when(cfg!(windows), |card| card.child(row(
                 "Minimize to tray",
                 "Keep Rova open in the Windows notification area when you minimize or close it",
@@ -1308,7 +1314,7 @@ impl SettingsPage {
     fn about(&self, cx: &mut Context<Self>) -> Div {
         let mpv = crate::player::mpv::available();
         card(cx)
-            .child(row("Rova", "Version 1.2", div(), cx))
+            .child(row("Rova", "Version 1.3", div(), cx))
             .child(row("Made by", "h_nguynn0", div(), cx))
             .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))

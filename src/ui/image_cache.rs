@@ -203,7 +203,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 24 * 1024 * 1024;
+const BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -268,7 +268,7 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
-        if self.tick % 4 == 0 {
+        if self.tick % 32 == 0 {
             self.trim_in_place(cx);
         }
         let (g, t) = (self.gen_, self.tick);
@@ -290,9 +290,9 @@ impl LruImageCache {
         self.items.values().map(|e| e.bytes).sum()
     }
 
-    fn evict_keys(&mut self, keys: Vec<(u64, u64, u64)>, total: &mut usize, cx: &mut App) -> bool {
+    fn evict_keys(&mut self, keys: Vec<(bool, u64, u64, u64)>, total: &mut usize, cx: &mut App) -> bool {
         let mut freed = false;
-        for (_, _, k) in keys {
+        for (_, _, _, k) in keys {
             if *total <= BUDGET_BYTES * 3 / 4 {
                 break;
             }
@@ -314,7 +314,13 @@ impl LruImageCache {
             return false;
         }
         let gen_ = self.gen_;
-        let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
+        let mut old: Vec<(bool, u64, u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(_, e)| !matches!(e.item, Slot::Gpui(_)) && e.used_gen < gen_)
+            // Evict large thumbnails before small channel avatars.
+            .map(|(k, e)| (e.bytes <= 64 * 1024, e.used_gen, e.used_tick, *k))
+            .collect();
         old.sort_unstable();
         self.evict_keys(old, &mut total, cx)
     }
@@ -331,11 +337,11 @@ impl LruImageCache {
             return;
         }
         let tick = self.tick;
-        let mut stale: Vec<(u64, u64, u64)> = self
+        let mut stale: Vec<(bool, u64, u64, u64)> = self
             .items
             .iter()
-            .filter(|(_, e)| tick.saturating_sub(e.used_tick) > 24)
-            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
+            .filter(|(_, e)| !matches!(e.item, Slot::Gpui(_)) && tick.saturating_sub(e.used_tick) > 200)
+            .map(|(k, e)| (e.bytes <= 64 * 1024, e.used_gen, e.used_tick, *k))
             .collect();
         stale.sort_unstable();
         self.evict_keys(stale, &mut total, cx);
@@ -347,9 +353,8 @@ impl LruImageCache {
 /// the pages kept for Back/Forward are told to redraw, so they reload what they need.
 pub fn on_navigate(cx: &mut App) {
     let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) else { return };
-    images.update(cx, |c, cx| {
+    images.update(cx, |c, _| {
         c.gen_ += 1;
-        c.trim(cx);
     });
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_millis(1000)).await;

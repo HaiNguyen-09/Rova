@@ -458,6 +458,7 @@ pub enum Dialog {
     SignIn,
     /// signing in to youtube.com in a browser, so watches reach the account
     WebSignIn,
+    SwitchAccount,
     SaveToPlaylist(VideoItem),
     TextPrompt { title: String, placeholder: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
@@ -535,24 +536,20 @@ pub fn open_sign_in(_window: &mut Window, cx: &mut App) {
 
 pub fn sign_out(cx: &mut App) {
     crate::api::auth::sign_out();
-    crate::store::clear_account_data();
+    let remaining = crate::api::auth::stored_account();
+    if remaining.is_none() {
+        crate::store::clear_account_data();
+        toast(cx, t("Signed out"));
+    } else if let Some(acc) = &remaining {
+        toast(cx, tf!("Signed out. Switched to {0}", acc.name));
+    }
     super::history::refresh_current(cx, false);
-    toast(cx, t("Signed out"));
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
-            a.yt_playlists = None;
-            a.yt_playlist_session = None;
-            a.favorite_membership = None;
-            a.yt_membership_for = None;
-            a.yt_saved.clear();
-            a.sidebar_cache = None;
-            a.history_suggestions.clear();
-            a.suggestions.clear();
-            for tab in &mut a.tabs {
-                tab.page = None;
+            a.reset_account_caches(cx);
+            if remaining.is_some() {
+                a.sync_switched_account(cx);
             }
-            a.rebuild_page = true;
-            cx.notify();
         });
     }
     cx.refresh_windows();
@@ -656,10 +653,15 @@ struct Tab {
     pinned: bool,
     player: Option<Entity<Player>>,
     last_active: std::time::Instant,
+    search_query: String,
 }
 
 impl Tab {
     fn new(id: u64, route: Route, pinned: bool) -> Self {
+        let search_query = match &route {
+            Route::Search(q) => q.clone(),
+            _ => String::new(),
+        };
         Self {
             id, route, pinned,
             page: None,
@@ -668,6 +670,7 @@ impl Tab {
             playback: None,
             player: None,
             last_active: std::time::Instant::now(),
+            search_query,
         }
     }
 }
@@ -876,6 +879,41 @@ impl Render for Shell {
     }
 }
 
+struct SidebarTooltip {
+    title: String,
+    shortcut: Option<&'static str>,
+}
+
+impl Render for SidebarTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let bg: Hsla = if p.dark { rgb(0x282828).into() } else { p.surface2 };
+        let border: Hsla = if p.dark { rgb(0x3a3a3a).into() } else { p.border };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(self.title.clone()))
+            .when_some(self.shortcut, |d, sc| {
+                d.child(div().text_size(px(11.)).text_color(p.text2).child(sc))
+            })
+    }
+}
+
+pub(crate) fn sidebar_tooltip(title: &'static str, shortcut: Option<&'static str>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        let title = t(title).to_string();
+        cx.new(|_| SidebarTooltip { title, shortcut }).into()
+    }
+}
+
 pub struct AppView {
     /// every tab in order; the entry at `active_tab` is a placeholder for the
     /// tab shown through the fields below
@@ -934,8 +972,12 @@ pub struct AppView {
     last_window_title: String,
     /// slide-over sidebar on the watch page
     drawer_open: bool,
+    drawer_closing: bool,
+    sidebar_animate: bool,
     /// sidebar subscriptions list: all channels instead of the first few
     subs_expanded: bool,
+    sidebar_scroll: ScrollHandle,
+    sidebar_hovered: bool,
     /// downloads dropdown under the topbar button
     dl_panel: bool,
     _subs: Vec<Subscription>,
@@ -1290,10 +1332,76 @@ impl AppView {
             rebuild_page: false,
             last_window_title: String::new(),
             drawer_open: false,
+            drawer_closing: false,
+            sidebar_animate: false,
             subs_expanded: false,
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_hovered: false,
             dl_panel: false,
             space_down: false,
             _subs: subs,
+        }
+    }
+
+    fn close_drawer(&mut self, cx: &mut Context<Self>) {
+        if !self.drawer_open {
+            return;
+        }
+        self.drawer_open = false;
+        self.drawer_closing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.drawer_open && app.drawer_closing {
+                    app.drawer_closing = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reset_account_caches(&mut self, cx: &mut Context<Self>) {
+        self.yt_playlists = None;
+        self.yt_playlist_session = None;
+        self.favorite_membership = None;
+        self.yt_membership_for = None;
+        self.yt_saved.clear();
+        self.sidebar_cache = None;
+        self.history_suggestions.clear();
+        self.suggestions.clear();
+        for tab in &mut self.tabs {
+            tab.page = None;
+        }
+        self.rebuild_page = true;
+        cx.notify();
+    }
+
+    fn sync_switched_account(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = blocking(crate::api::auth::sync_search_history).await;
+            let res = blocking(crate::api::auth::sync_subscriptions).await;
+            let _ = this.update(cx, |t, cx| {
+                if let Ok((added, removed)) = res {
+                    if added > 0 || removed > 0 {
+                        t.reload_page = true;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn switch_to_account(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(acc) = crate::api::auth::switch_account(&key) {
+            self.dialog = None;
+            self.reset_account_caches(cx);
+            super::history::refresh_current(cx, false);
+            toast(cx, tf!("Switched to {0}", acc.name));
+            cx.refresh_windows();
+            self.sync_switched_account(cx);
         }
     }
 
@@ -1347,7 +1455,6 @@ impl AppView {
                         return false;
                     }
                     t.login.code = Some(dc.clone());
-                    t.open_sign_in_browser(cx);
                     cx.notify();
                     true
                 })
@@ -1380,6 +1487,7 @@ impl AppView {
                                 let acc = grant.activate();
                                 t.dialog = None;
                                 t.login.code = None;
+                                t.reset_account_caches(cx);
                                 t.reload_page = true;
                                 toast(cx, tf!("Signed in as {0}", acc.name));
                                 cx.notify();
@@ -1608,7 +1716,7 @@ impl AppView {
         } else if let Some(dc) = &self.login.code {
             let code = dc.user_code.clone();
             col = col
-                .child(div().text_sm().text_color(p.text2).child(t("Google opened in your browser with this code filled in. Pick your account and allow access.")))
+                .child(div().text_sm().text_color(p.text2).child(t("Open youtube.com/activate in your browser (or click Open browser below), enter this code, pick your account and allow access.")))
                 .child(
                     div()
                         .id("si-code")
@@ -1659,6 +1767,91 @@ impl AppView {
                     .child(cancel),
             );
         }
+        col.into_any_element()
+    }
+
+    fn render_switch_account(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let accounts = crate::api::auth::saved_accounts();
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(icon("users").size_5().text_color(p.text))
+                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Switch account"))),
+                    )
+                    .child(icon_button("dlg-sw-close", "x", cx).on_click(cx.listener(|this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    }))),
+            );
+        if accounts.is_empty() {
+            col = col.child(div().py_3().text_sm().text_color(p.text2).child(t("No signed-in accounts yet.")));
+        } else {
+            let mut list = div().flex().flex_col().gap_1();
+            for acc in accounts {
+                let key = acc.key.clone();
+                let active = acc.active;
+                let handle = acc.account.handle.clone().unwrap_or_default();
+                let row_hover = p.hover;
+                let active_bg = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.06) };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("sw-acc-{}", acc.key)))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_2p5()
+                        .rounded_lg()
+                        .when(active, |d| d.bg(active_bg))
+                        .when(!active, |d| d.cursor_pointer().hover(move |s| s.bg(row_hover)))
+                        .child(avatar(acc.account.avatar.as_deref(), px(36.), &acc.account.name, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(acc.account.name))
+                                .when(!handle.is_empty(), |d| d.child(div().text_xs().text_color(p.text2).truncate().child(handle))),
+                        )
+                        .when(active, |d| d.child(icon("check").size_4().text_color(p.accent)))
+                        .when(!active, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_to_account(key.clone(), cx);
+                            }))
+                        }),
+                );
+            }
+            col = col.child(list);
+        }
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt_2()
+                .child(
+                    pill("sw-add", Some("plus"), "Add account", cx)
+                        .bg(p.link)
+                        .text_color(white())
+                        .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx))),
+                )
+                .child(pill("sw-close", None, "Close", cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.dialog = None;
+                    cx.notify();
+                }))),
+        );
         col.into_any_element()
     }
 
@@ -1722,6 +1915,68 @@ impl AppView {
     }
 
     /// The account's avatar, or the "Sign in" button (just its icon when `compact`).
+    fn open_incognito_menu(pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let items = vec![
+            MenuItem::new("incognito", t("You're incognito"), |_, _| {}),
+            MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
+            MenuItem::new("incognito", t("Turn off Incognito"), |_, cx| set_incognito(false, cx)),
+        ];
+        open_menu(pos, items, window, cx);
+    }
+
+    fn open_signed_in_menu(acc: crate::api::auth::Account, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let handle = acc.handle.clone();
+        let items = vec![
+            MenuItem::new("square-user", t("Your channel"), move |_, cx| {
+                let Some(h) = handle.clone() else {
+                    toast(cx, t("Channel handle unknown"));
+                    return;
+                };
+                let url = format!("https://www.youtube.com/{}", if h.starts_with('@') { h } else { format!("@{h}") });
+                cx.spawn(async move |cx| {
+                    let res = blocking(move || innertube::resolve_url(&url)).await;
+                    let _ = cx.update(|cx| match res {
+                        Ok(innertube::ResolvedUrl::Channel(id)) => {
+                            if let Some(w) = cx.active_window() {
+                                let _ = w.update(cx, |_, window, cx| navigate(Route::Channel(id), window, cx));
+                            }
+                        }
+                        _ => toast(cx, t("Could not open your channel")),
+                    });
+                })
+                .detach();
+            }),
+            MenuItem::new("history", t("History"), |window, cx| navigate(Route::History, window, cx)),
+            MenuItem::new("list-video", t("Playlists"), |window, cx| navigate(Route::Library, window, cx)),
+            MenuItem::new("refresh-cw", t("Sync subscriptions"), |_, cx| {
+                cx.spawn(async move |cx| {
+                    let res = blocking(crate::api::auth::sync_subscriptions).await;
+                    let _ = cx.update(|cx| {
+                        match res {
+                            Ok((0, 0)) => toast(cx, t("Subscriptions are up to date")),
+                            Ok((added, 0)) => toast(cx, tf!("Added {0} subscriptions", added)),
+                            Ok((added, removed)) => toast(cx, tf!("Added {0} subscriptions, removed {1} from the previous account", added, removed)),
+                            Err(e) => toast(cx, crate::ui::friendly_error(&e.to_string())),
+                        }
+                        cx.refresh_windows();
+                    });
+                })
+                .detach();
+            }),
+            MenuItem::new("incognito", t("Turn on Incognito"), |_, cx| set_incognito(true, cx)),
+            MenuItem::new("users", t("Switch account"), |_, cx| {
+                if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                    app.update(cx, |a, cx| {
+                        a.dialog = Some(Dialog::SwitchAccount);
+                        cx.notify();
+                    });
+                }
+            }),
+            MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
+        ];
+        open_menu(pos, items, window, cx);
+    }
+
     fn account_button(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         if crate::incognito::active() {
@@ -1740,14 +1995,7 @@ impl AppView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
                 .child(icon("incognito").size_5().text_color(p.text))
-                .on_click(|ev, window, cx| {
-                    let items = vec![
-                        MenuItem::new("incognito", t("You're incognito"), |_, _| {}),
-                        MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
-                        MenuItem::new("incognito", t("Turn off Incognito"), |_, cx| set_incognito(false, cx)),
-                    ];
-                    open_menu(ev.position(), items, window, cx);
-                })
+                .on_click(|ev, window, cx| Self::open_incognito_menu(ev.position(), window, cx))
                 .into_any_element();
         }
         if !crate::api::auth::signed_in() {
@@ -1789,63 +2037,7 @@ impl AppView {
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .child(crate::ui::avatar(acc.avatar.as_deref(), px(30.), &acc.name, cx))
-            .on_click(move |ev, window, cx| {
-                let label = match &acc.handle {
-                    Some(h) => format!("{}  ·  {}", acc.name, h),
-                    None => acc.name.clone(),
-                };
-                let handle = acc.handle.clone();
-                let items = vec![
-                    MenuItem::new("circle-user", label, |_, _| {}),
-                    MenuItem::new("square-user", t("Your channel"), move |_, cx| {
-                        let Some(h) = handle.clone() else {
-                            toast(cx, t("Channel handle unknown"));
-                            return;
-                        };
-                        let url = format!("https://www.youtube.com/{}", if h.starts_with('@') { h } else { format!("@{h}") });
-                        cx.spawn(async move |cx| {
-                            let res = blocking(move || innertube::resolve_url(&url)).await;
-                            let _ = cx.update(|cx| match res {
-                                Ok(innertube::ResolvedUrl::Channel(id)) => {
-                                    if let Some(w) = cx.active_window() {
-                                        let _ = w.update(cx, |_, window, cx| navigate(Route::Channel(id), window, cx));
-                                    }
-                                }
-                                _ => toast(cx, t("Could not open your channel")),
-                            });
-                        })
-                        .detach();
-                    }),
-                    MenuItem::new("history", t("History"), |window, cx| navigate(Route::History, window, cx)),
-                    MenuItem::new("list-video", t("Playlists"), |window, cx| navigate(Route::Library, window, cx)),
-                    MenuItem::new("download", t("Downloads"), |window, cx| navigate(Route::Downloads, window, cx)),
-                    MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
-                    MenuItem::new("refresh-cw", t("Sync subscriptions"), |_, cx| {
-                        cx.spawn(async move |cx| {
-                            let res = blocking(crate::api::auth::sync_subscriptions).await;
-                            let _ = cx.update(|cx| {
-                                match res {
-                                    Ok((0, 0)) => toast(cx, t("Subscriptions are up to date")),
-                                    Ok((added, 0)) => toast(cx, tf!("Added {0} subscriptions", added)),
-                                    Ok((added, removed)) => toast(cx, tf!("Added {0} subscriptions, removed {1} from the previous account", added, removed)),
-                                    Err(e) => toast(cx, crate::ui::friendly_error(&e.to_string())),
-                                }
-                                cx.refresh_windows();
-                            });
-                        })
-                        .detach();
-                    }),
-                    MenuItem::new("incognito", t("Turn on Incognito"), |_, cx| set_incognito(true, cx)),
-                    MenuItem::new("users", t("Switch account"), |_, cx| {
-                        sign_out(cx);
-                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                            app.update(cx, |a, cx| a.start_sign_in(cx));
-                        }
-                    }),
-                    MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
-                ];
-                open_menu(ev.position(), items, window, cx);
-            })
+            .on_click(move |ev, window, cx| Self::open_signed_in_menu(acc.clone(), ev.position(), window, cx))
             .into_any_element()
     }
 
@@ -1859,6 +2051,7 @@ impl AppView {
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
+        self.sidebar_animate = false;
         if route == self.route {
             // re-navigating to the same place refreshes it (like clicking Home again)
             if !matches!(route, Route::Watch { .. }) {
@@ -1891,6 +2084,7 @@ impl AppView {
     // ───── tabs ─────
 
     pub fn new_tab(&mut self, route: Route, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_animate = false;
         match &route {
             Route::Channel(id) | Route::Playlist(id) | Route::Watch { id, .. } if id.is_empty() => return,
             _ => {}
@@ -1966,12 +2160,15 @@ impl AppView {
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
+        self.sidebar_animate = false;
         // park the shown tab
+        let cur_search = self.search.read(cx).value().to_string();
         let cur = &mut self.tabs[self.active_tab];
         cur.route = self.route.clone();
         cur.page = Some(self.page.clone());
         cur.history = std::mem::take(&mut self.history);
         cur.forward = std::mem::take(&mut self.forward);
+        cur.search_query = cur_search;
         if self.independent_tab_playback {
             player(cx).update(cx, |p, cx| {
                 p.end_boost();
@@ -1996,6 +2193,10 @@ impl AppView {
         self.route = next.route;
         self.history = next.history;
         self.forward = next.forward;
+        if self.search.read(cx).value().as_ref() != next.search_query.as_str() {
+            let q = next.search_query.clone();
+            self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+        }
         // a watch page for another video than the one playing is built again,
         // which starts its video (the same as going back to it)
         let playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
@@ -2040,17 +2241,8 @@ impl AppView {
         cx.notify();
     }
 
-    fn desired_window_title(&self, cx: &App) -> String {
-        if matches!(self.route, Route::Home) {
-            return "Rova".to_string();
-        }
-        let tab_player = self.tabs.get(self.active_tab).and_then(|t| t.player.as_ref());
-        let label = Self::tab_label(&self.route, tab_player, cx);
-        if label.is_empty() {
-            "Rova".to_string()
-        } else {
-            format!("{label} - Rova")
-        }
+    fn desired_window_title(&self, _cx: &App) -> String {
+        "Rova".to_string()
     }
 
     fn sync_window_title(&mut self, window: &mut Window, cx: &App) {
@@ -2244,7 +2436,7 @@ impl AppView {
             .items_center()
             .gap_1()
             .h(px(TAB_BAR_HEIGHT))
-            .px_3()
+            .px_6()
             .bg(if transparent { hsla(0., 0., 0., 0.) } else { p.bg })
             .when(!transparent, |d| d.border_b_1().border_color(p.border))
             .overflow_x_scroll();
@@ -2598,6 +2790,7 @@ impl AppView {
             .size_10()
             .rounded_full()
             .cursor_pointer()
+            .tooltip(sidebar_tooltip("Downloads", None))
             .when(open, |d| d.bg(nav_hover))
             .hover(move |s| s.bg(nav_hover))
             .active(move |s| s.bg(nav_active))
@@ -2664,8 +2857,8 @@ impl AppView {
         let radius = rems(0.375 * thumbnail_corner_scale());
         let mut jobs = cx.try_global::<downloads::Downloads>().map(|d| d.jobs.lock().clone()).unwrap_or_default();
         jobs.reverse();
+        let small_btn_hover: Hsla = if p.dark { hsla(0., 0., 1., 0.18) } else { hsla(0., 0., 0., 0.14) };
         let small_btn = |id: SharedString, ic: &'static str, tip: &'static str| {
-            let _ = tip;
             div()
                 .id(id)
                 .flex()
@@ -2675,7 +2868,8 @@ impl AppView {
                 .size_7()
                 .rounded_full()
                 .cursor_pointer()
-                .hover(move |s| s.bg(p.hover))
+                .hover(move |s| s.bg(small_btn_hover))
+                .tooltip(sidebar_tooltip(tip, None))
                 .child(icon(ic).size_4().text_color(p.text2))
         };
         let mut list = div().id("dlp-list").flex().flex_col().max_h(px(420.)).overflow_y_scroll().py_1();
@@ -2694,18 +2888,25 @@ impl AppView {
         for j in jobs.iter().take(50) {
             let id = j.id;
             let title = if j.video.title.is_empty() { j.video.id.clone() } else { j.video.title.clone() };
+            let mut file_missing = false;
             let (line, color, running) = match &j.status {
                 JobStatus::Queued => (t("Waiting…").to_string(), p.text2, true),
                 JobStatus::Running => (format!("{:.0}%{}", j.progress * 100.0, j.detail.split("at").nth(1).map(|s| format!(", {}", s.trim())).unwrap_or_default()), p.text2, true),
-                JobStatus::Done(path) => (
-                    std::fs::metadata(path).map(|m| tf!("{0} MB, {1}", format_args!("{:.1}", m.len() as f64 / 1e6), j.format)).unwrap_or_else(|_| t("File missing").into()),
-                    p.text2,
-                    false,
-                ),
+                JobStatus::Done(path) => match std::fs::metadata(path) {
+                    Ok(m) => (tf!("{0} MB, {1}", format_args!("{:.1}", m.len() as f64 / 1e6), j.format), p.text2, false),
+                    Err(_) => {
+                        file_missing = true;
+                        (t("File missing").into(), p.text2, false)
+                    }
+                },
                 JobStatus::Failed(e) => (tf!("Failed: {0}", e), rgb(0xff4e45).into(), false),
                 JobStatus::Cancelled => (t("Cancelled").into(), p.text2, false),
             };
-            let done_path = if let JobStatus::Done(pth) = &j.status { Some(pth.clone()) } else { None };
+            let done_path = if let JobStatus::Done(pth) = &j.status {
+                (!file_missing).then(|| pth.clone())
+            } else {
+                None
+            };
             let open_path = done_path.clone();
             let mut row = div()
                 .id(SharedString::from(format!("dlp-{id}")))
@@ -2731,6 +2932,7 @@ impl AppView {
                         .rounded(radius)
                         .overflow_hidden()
                         .bg(p.chip)
+                        .when(file_missing, |d| d.opacity(0.70))
                         .child(img(j.video.thumbnail.clone()).size_full().aspect_ratio(72. / 40.).rounded(radius).object_fit(ObjectFit::Cover)),
                 )
                 .child(
@@ -2740,7 +2942,15 @@ impl AppView {
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(title))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if file_missing { p.text2 } else { p.text })
+                                .when(file_missing, |d| d.line_through())
+                                .truncate()
+                                .child(title),
+                        )
                         .child(div().text_xs().text_color(color).truncate().child(line))
                         .when(running, |d| {
                             d.child(
@@ -2761,16 +2971,16 @@ impl AppView {
                 }));
             } else {
                 if let Some(pth) = done_path.clone() {
-                    row = row.child(small_btn(SharedString::from(format!("dlp-f-{id}")), "folder-open", t("Show in folder")).on_click(move |_, _, cx| {
+                    row = row.child(small_btn(SharedString::from(format!("dlp-f-{id}")), "folder-open", "Show in folder").on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         reveal_in_folder(&pth, cx);
                     }));
-                    row = row.child(small_btn(SharedString::from(format!("dlp-d-{id}")), "trash-2", t("Delete file")).on_click(move |_, _, cx| {
+                    row = row.child(small_btn(SharedString::from(format!("dlp-d-{id}")), "trash-2", "Delete file").on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         downloads::delete_file(id, cx)
                     }));
                 }
-                row = row.child(small_btn(SharedString::from(format!("dlp-r-{id}")), "x", t("Remove from list")).on_click(move |_, _, cx| {
+                row = row.child(small_btn(SharedString::from(format!("dlp-r-{id}")), "x", "Remove from list").on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     downloads::remove(id, cx)
                 }));
@@ -2785,12 +2995,29 @@ impl AppView {
                 .rounded_full()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.link)
+                .text_color(p.accent)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
                 .child(t(label))
         };
         let has_finished = jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued));
+        let blur = store::settings_snapshot().sidebar_blur;
+        let amb = if blur { player(cx).read(cx).ambient_frame.clone() } else { None };
+        let has_amb = amb.is_some();
+        let dlp_base: Hsla = if !blur {
+            p.surface2
+        } else if has_amb {
+            if p.dark { rgb(0x181818).into() } else { p.surface2 }
+        } else if p.dark {
+            rgb(0x282828).into()
+        } else {
+            p.surface2
+        };
+        let dlp_tint: Hsla = if blur && has_amb {
+            if p.dark { hsla(0., 0., 0.14, 0.72) } else { p.surface2.opacity(0.84) }
+        } else {
+            hsla(0., 0., 0., 0.)
+        };
         Some(
             deferred(
                 div()
@@ -2809,49 +3036,59 @@ impl AppView {
                         div()
                             .id("dlp")
                             .occlude()
+                            .relative()
+                            .overflow_hidden()
                             .absolute()
                             .top(px(52.))
                             .right(px(150.))
                             .w(px(400.))
                             .rounded_xl()
-                            .bg(p.surface2)
+                            .bg(dlp_base)
                             .border_1()
                             .border_color(p.border)
                             .shadow_2xl()
-                            .flex()
-                            .flex_col()
+                            .when_some(amb, |d, frame| {
+                                d.child(img(frame).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).opacity(0.45))
+                            })
                             .child(
                                 div()
+                                    .relative()
+                                    .bg(dlp_tint)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_4()
-                                    .pt_3()
-                                    .pb_2()
-                                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Downloads")))
-                                    .when(has_finished, |d| {
-                                        d.child(footer_btn("dlp-clear", "Clear list").on_click(|_, _, cx| downloads::clear_history(cx)))
-                                    }),
-                            )
-                            .child(list)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_2()
-                                    .py_2()
-                                    .border_t_1()
-                                    .border_color(p.border)
-                                    .child(footer_btn("dlp-folder", "Open folder").on_click(|_, _, _| {
-                                        let d = store::settings_snapshot().download_dir.clone();
-                                        let _ = std::fs::create_dir_all(&d);
-                                        let _ = open::that(d);
-                                    }))
-                                    .child(footer_btn("dlp-page", "Open downloads page").on_click(cx.listener(|this, _, window, cx| {
-                                        this.dl_panel = false;
-                                        this.go(Route::Downloads, window, cx)
-                                    }))),
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_4()
+                                            .pt_3()
+                                            .pb_2()
+                                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Downloads")))
+                                            .when(has_finished, |d| {
+                                                d.child(footer_btn("dlp-clear", "Clear list").on_click(|_, _, cx| downloads::clear_history(cx)))
+                                            }),
+                                    )
+                                    .child(list)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2()
+                                            .py_2()
+                                            .border_t_1()
+                                            .border_color(p.border)
+                                            .child(footer_btn("dlp-folder", "Open folder").on_click(|_, _, _| {
+                                                let d = store::settings_snapshot().download_dir.clone();
+                                                let _ = std::fs::create_dir_all(&d);
+                                                let _ = open::that(d);
+                                            }))
+                                            .child(footer_btn("dlp-page", "Open downloads page").on_click(cx.listener(|this, _, window, cx| {
+                                                this.dl_panel = false;
+                                                this.go(Route::Downloads, window, cx)
+                                            }))),
+                                    ),
                             ),
                     ),
             )
@@ -2949,8 +3186,7 @@ impl AppView {
             }
             // an open menu drawer closes before Esc goes back a page
             if self.drawer_open {
-                self.drawer_open = false;
-                cx.notify();
+                self.close_drawer(cx);
                 return;
             }
             if search_focused {
@@ -3043,11 +3279,12 @@ impl AppView {
         if k == "space" {
             self.space_down = true;
         }
+        let is_watch = matches!(self.route, Route::Watch { .. });
         let handled = p.update(cx, |pl: &mut Player, cx| {
             let handled = match (playback_key, m.shift) {
                 ("space", _) => {
                     // acted on at release (tap) or while held (2x)
-                    if held {
+                    if held && is_watch && !pl.paused {
                         pl.start_boost(cx);
                         cx.notify();
                     }
@@ -3128,18 +3365,6 @@ impl AppView {
                     crate::ui::toast(cx, tf!("Aspect ratio: {0}", t(crate::player::aspect::label(next))));
                     true
                 }
-                ("g", false) => {
-                    let next = !store::settings_snapshot().ambilight;
-                    store::update_settings(|s| s.ambilight = next);
-                    if next {
-                        pl.refresh_ambient();
-                    } else {
-                        pl.clear_ambient(cx);
-                    }
-                    cx.refresh_windows();
-                    crate::ui::toast(cx, t(if next { "Ambient light: On" } else { "Ambient light: Off" }));
-                    true
-                }
                 _ => false,
             };
             cx.notify();
@@ -3176,7 +3401,7 @@ impl AppView {
 
     // ───── chrome ─────
 
-    fn render_topbar(&mut self, transparent: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&mut self, transparent: bool, sidebar_visible: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         localize_placeholder(&self.search, "Search or paste a YouTube link", window, cx);
         let p = pal(cx);
         let can_back = !self.history.is_empty();
@@ -3190,7 +3415,7 @@ impl AppView {
         let width = window.viewport_size().width;
         let rem = window.rem_size();
         let roomy = width >= rem * 62.5;
-        let wide = width >= rem * 56.;
+        let scale = store::settings_snapshot().ui_scale.clamp(0.75, 1.5);
         let search_bg: Hsla = if transparent {
             if p.dark { hsla(0., 0., 0.14, 0.5) } else { hsla(0., 0., 1., 0.5) }
         } else if p.dark {
@@ -3223,46 +3448,51 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(nav_btn("menu", "menu").on_click(cx.listener(|this, _, window, cx| {
-                        if this.menu_is_drawer(window) {
-                            this.drawer_open ^= true;
-                        } else {
-                            let ui = cx.global_mut::<UiState>();
-                            ui.sidebar_open ^= true;
-                            store::kv_set_async("sidebar_open", &ui.sidebar_open.to_string());
-                        }
-                        cx.refresh_windows();
-                    })))
+                    .when(!sidebar_visible, |d| {
+                        d.child(
+                            div()
+                                .id("menu")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(36.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .tooltip(sidebar_tooltip("Open sidebar", None))
+                                .child(crate::ui::logo(px(22. * scale), cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.menu_is_drawer(window) {
+                                        if this.drawer_open {
+                                            this.close_drawer(cx);
+                                        } else {
+                                            this.drawer_closing = false;
+                                            this.drawer_open = true;
+                                        }
+                                    } else {
+                                        this.sidebar_animate = true;
+                                        let ui = cx.global_mut::<UiState>();
+                                        ui.sidebar_open ^= true;
+                                        store::kv_set_async("sidebar_open", &ui.sidebar_open.to_string());
+                                    }
+                                    cx.refresh_windows();
+                                })),
+                        )
+                    })
                     .child(
                         nav_btn("back", "arrow-left")
                             .when(!can_back, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
-                    .child(
-                        nav_btn("forward", "arrow-right")
-                            .when(!can_forward, |d| d.opacity(0.35))
-                            .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
-                    )
+                    .when(can_forward, |d| {
+                        d.child(
+                            nav_btn("forward", "arrow-right")
+                                .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
+                        )
+                    })
                     .when(roomy, |d| {
                         d.child(nav_btn("refresh", "rotate-cw").on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
-                                nav_btn("new-tab", "plus")
-                                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-                            )
-                    })
-                    .child(
-                        div()
-                            .id("logo")
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .ml_2()
-                            .cursor_pointer()
-                            .on_click(Self::open_route_click(Route::Home, cx))
-                            .on_aux_click(Self::middle_click_new_tab(Route::Home, cx))
-                            .child(crate::ui::logo(px(28.), window.scale_factor()))
-                            .when(wide, |d| d.child(crate::ui::wordmark(cx))),
-                    ),
+                    }),
             )
             // Native caption hit testing must leave the controls clickable.
             .child(drag_gap("drag-l").flex_1().min_w(px(8.)))
@@ -3392,7 +3622,6 @@ impl AppView {
                     .items_center()
                     .gap_1()
                     .child(self.render_dl_button(cx))
-                    .child(self.account_button(!wide, cx))
                     .child(drag_gap("drag-c").w_3())
                     .child(window_controls(maximized, cx)),
             );
@@ -3569,118 +3798,445 @@ impl AppView {
     }
 
     /// The full menu, or the compact rail of the main destinations.
-    fn render_sidebar(&mut self, full: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&mut self, full: bool, in_drawer: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let route = self.route.clone();
         let s = store::settings_snapshot();
+        let scale = s.ui_scale.clamp(0.75, 1.5);
+        let s_rem = |n: f32| rems(n / 16.0);
+        let blur = s.sidebar_blur;
+        let has_amb = in_drawer && blur && player(cx).read(cx).ambient_frame.is_some();
+        let side_bg: Hsla = if !in_drawer {
+            hsla(0., 0., 0., 0.)
+        } else if has_amb {
+            if p.dark { hsla(0., 0., 0.125, 0.70) } else { p.surface.opacity(0.70) }
+        } else if p.dark {
+            rgb(0x202020).into()
+        } else {
+            p.surface
+        };
+        let row_sel: Hsla = if p.dark { hsla(0., 0., 0.192, 0.80) } else { p.chip };
+        let row_hover: Hsla = if p.dark { hsla(0., 0., 0.192, 0.55) } else { p.hover };
+        let ind_color: Hsla = if p.dark { rgb(0xc07777).into() } else { p.accent };
+        let incognito = crate::incognito::active();
+
+        let ms_icon = |name: &str, active: bool| -> AnyElement {
+            let path = if active { format!("ms-{name}-fill") } else { format!("ms-{name}") };
+            icon(&path).size(s_rem(20.)).text_color(p.text).into_any_element()
+        };
+        let indicator = |active: bool| -> AnyElement {
+            if !active {
+                return div().w(s_rem(3.)).h(s_rem(14.)).flex_none().into_any_element();
+            }
+            div().w(s_rem(3.)).h(s_rem(14.)).rounded_r(s_rem(3.)).bg(ind_color).flex_none().into_any_element()
+        };
+
         if !full {
             // compact rail
             let rail = |id: &'static str, ic: &'static str, label: &'static str, r: Route, active: bool, cx: &mut Context<Self>| {
                 Self::bind_sidebar_nav(
                     div()
                         .id(id)
+                        .relative()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_1p5()
-                        .py_3p5()
+                        .gap(s_rem(5.))
+                        .py(s_rem(10.))
                         .w_full()
-                        .px_1()
-                        .rounded_xl()
+                        .px(s_rem(4.))
+                        .rounded(s_rem(6.))
                         .cursor_pointer()
-                        .when(active, |d| d.bg(p.chip))
-                        .hover(move |s| s.bg(p.hover))
-                        .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
-                        .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(label)),
+                        .when(active, |d| d.bg(row_sel))
+                        .hover(move |st| st.bg(row_hover))
+                        .when(active, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .my_auto()
+                                    .w(s_rem(3.))
+                                    .h(s_rem(14.))
+                                    .rounded_r(s_rem(3.))
+                                    .bg(ind_color),
+                            )
+                        })
+                        .child(ms_icon(ic, active))
+                        .child(div().w_full().truncate().text_center().text_size(s_rem(10.)).text_color(p.text).child(t(label).to_string())),
                     r,
                     None,
                     cx,
                 )
             };
-            return div()
+            let mini_user = if incognito {
+                div()
+                    .id("r-user")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(s_rem(36.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(row_hover))
+                    .tooltip(sidebar_tooltip("You're incognito", None))
+                    .child(icon("incognito").size(s_rem(20.)).text_color(p.text))
+                    .on_click(|ev, window, cx| Self::open_incognito_menu(ev.position(), window, cx))
+                    .into_any_element()
+            } else if !crate::api::auth::signed_in() {
+                div()
+                    .id("r-user")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(s_rem(36.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(row_hover))
+                    .tooltip(sidebar_tooltip("Sign in", None))
+                    .child(ms_icon("circle-user", false))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
+                    .into_any_element()
+            } else {
+                let acc = crate::api::auth::account().unwrap_or_default();
+                let name = acc.name.clone();
+                div()
+                    .id("r-user")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(s_rem(36.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(row_hover))
+                    .tooltip(move |_, cx| cx.new(|_| SidebarTooltip { title: name.clone(), shortcut: None }).into())
+                    .child(crate::ui::avatar(acc.avatar.as_deref(), px(26. * scale), &acc.name, cx))
+                    .on_click(move |ev, window, cx| Self::open_signed_in_menu(acc.clone(), ev.position(), window, cx))
+                    .into_any_element()
+            };
+            let settings_active = route == Route::Settings;
+            let mini_settings = Self::bind_sidebar_nav(
+                div()
+                    .id("r-set")
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(s_rem(36.))
+                    .rounded(s_rem(6.))
+                    .cursor_pointer()
+                    .when(settings_active, |d| d.bg(row_sel))
+                    .hover(move |st| st.bg(row_hover))
+                    .when(settings_active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .my_auto()
+                                .w(s_rem(3.))
+                                .h(s_rem(14.))
+                                .rounded_r(s_rem(3.))
+                                .bg(ind_color),
+                        )
+                    })
+                    .tooltip(sidebar_tooltip("Settings", None))
+                    .child(ms_icon("settings", settings_active)),
+                Route::Settings,
+                None,
+                cx,
+            );
+            let mini_panel = div()
                 .flex()
                 .flex_col()
                 .flex_none()
-                .gap_1()
-                .w(px(COLLAPSED_SIDEBAR_WIDTH))
-                .px_1()
-                .pt_1()
-                .child(rail("r-home", "house", "Home", Route::Home, route == Route::Home, cx))
-                .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
-                .child(rail("r-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
-                .child(rail("r-you", "circle-user", "You", Route::Library, route == Route::Library, cx))
-                .child(rail("r-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, cx))
-                .into_any_element();
+                .w(s_rem(68.))
+                .h_full()
+                .overflow_hidden()
+                .bg(side_bg)
+                .px(s_rem(6.))
+                .pt(s_rem(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .gap(s_rem(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .pb(s_rem(6.))
+                                .child(
+                                    div()
+                                        .id("r-open")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(s_rem(34.))
+                                        .rounded(s_rem(6.))
+                                        .cursor_pointer()
+                                        .tooltip(sidebar_tooltip("Open sidebar", None))
+                                        .child(crate::ui::logo(px(22. * scale), cx))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_animate = true;
+                                            let ui = cx.global_mut::<UiState>();
+                                            ui.sidebar_open = true;
+                                            store::kv_set_async("sidebar_open", "true");
+                                            cx.refresh_windows();
+                                        })),
+                                ),
+                        )
+                        .child(rail("r-home", "house", "Home", Route::Home, route == Route::Home, cx))
+                        .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
+                        .child(rail("r-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
+                        .child(rail("r-you", "circle-user", "You", Route::Library, route == Route::Library, cx))
+                        .child(rail("r-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .gap(s_rem(4.))
+                        .pb(s_rem(10.))
+                        .child(mini_settings)
+                        .child(mini_user),
+                );
+            return if self.sidebar_animate {
+                mini_panel
+                    .with_animation(
+                        "sidebar-collapse",
+                        Animation::new(std::time::Duration::from_millis(200)).with_easing(ease_out_quint()),
+                        move |d, t| d.w(s_rem(220. - (220. - 68.) * t)),
+                    )
+                    .into_any_element()
+            } else {
+                mini_panel.into_any_element()
+            };
         }
-        // one row: icon (or avatar) + label, YouTube-like density
+
         let row = |id: SharedString, lead: AnyElement, label: String, active: bool| {
             div()
                 .id(id)
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_5()
-                .px_3()
-                .h(px(38.))
-                .rounded_lg()
+                .gap(s_rem(8.))
+                .h(s_rem(34.))
+                .pr(s_rem(10.))
+                .rounded(s_rem(6.))
                 .cursor_pointer()
-                .text_sm()
+                .text_size(s_rem(14.))
                 .text_color(p.text)
-                .when(active, |d| d.bg(p.chip).font_weight(FontWeight::MEDIUM))
-                .hover(move |s| s.bg(p.hover))
-                .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(lead))
+                .when(active, |d| d.bg(row_sel).font_weight(FontWeight::MEDIUM))
+                .hover(move |st| st.bg(row_hover))
+                .child(indicator(active))
+                .child(div().flex().flex_none().items_center().justify_center().size(s_rem(20.)).child(lead))
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
-        let ic = |name: &str, active: bool| -> AnyElement {
-            icon(name).size_5().text_color(if active { p.accent } else { p.text }).into_any_element()
-        };
         let entry = |id: &'static str, name: &'static str, label: &str, r: Route, active: bool, cx: &mut Context<Self>| {
-            Self::bind_sidebar_nav(row(id.into(), ic(name, active), t(label).to_string(), active), r, None, cx)
+            Self::bind_sidebar_nav(row(id.into(), ms_icon(name, active), t(label).to_string(), active), r, None, cx)
         };
         let heading = |title: &str| {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .px_3()
-                .pt_1()
-                .pb_1()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
+                .gap(s_rem(6.))
+                .h(s_rem(28.))
+                .px(s_rem(8.))
+                .rounded(s_rem(6.))
+                .text_size(s_rem(14.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
                 .child(t(title).to_string())
         };
-        let sep = || div().flex_none().mx_3().my_3().h(px(1.)).bg(p.border);
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(s_rem(48.))
+            .px(s_rem(10.))
+            .child(
+                Self::bind_sidebar_nav(
+                    div()
+                        .id("s-brand-home")
+                        .flex()
+                        .items_center()
+                        .gap(s_rem(8.))
+                        .px(s_rem(4.))
+                        .py(s_rem(4.))
+                        .rounded(s_rem(6.))
+                        .cursor_pointer()
+                        .child(crate::ui::logo(px(22. * scale), cx))
+                        .child(div().text_size(s_rem(16.)).font_weight(FontWeight::BOLD).text_color(p.text).child("Rova")),
+                    Route::Home,
+                    None,
+                    cx,
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(s_rem(2.))
+                    .child(
+                        div()
+                            .id("s-new-tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(s_rem(30.))
+                            .rounded(s_rem(6.))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(row_hover))
+                            .tooltip(sidebar_tooltip("New tab", Some("Ctrl+T")))
+                            .child(icon("ms-plus").size(s_rem(20.)).text_color(p.text))
+                            .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("s-close-sidebar")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(s_rem(30.))
+                            .rounded(s_rem(6.))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(row_hover))
+                            .tooltip(sidebar_tooltip("Close sidebar", None))
+                            .child(icon("ms-panel-left").size(s_rem(20.)).text_color(p.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.drawer_open {
+                                    this.close_drawer(cx);
+                                } else {
+                                    this.sidebar_animate = true;
+                                    let ui = cx.global_mut::<UiState>();
+                                    ui.sidebar_open = false;
+                                    store::kv_set_async("sidebar_open", "false");
+                                    cx.refresh_windows();
+                                }
+                            })),
+                    ),
+            );
 
         let mut col = div()
             .id("sidebar")
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(232.))
-            .h_full()
-            .px_2()
-            .pt_1()
-            .pb_4()
+            .size_full()
+            .px(s_rem(10.))
+            .pb(s_rem(20.))
+            .gap(s_rem(2.))
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .child(entry("s-home", "house", "Home", Route::Home, route == Route::Home, cx))
-            .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
-            .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
-            .child(sep())
-            .child(Self::bind_sidebar_nav(
-                heading("You").id("s-you").cursor_pointer().rounded_lg().h(px(38.)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
-                Route::Library,
-                None,
-                cx,
-            ))
-            .child(entry("s-hist", "history", "History", Route::History, route == Route::History, cx))
-            .child(entry("s-pl", "list-video", "Playlists", Route::Library, route == Route::Library, cx));
-        let incognito = crate::incognito::active();
+            .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)));
+
         let SidebarData { playlists, subs, .. } = if incognito {
             SidebarData { key: 0, playlists: Vec::new(), subs: Vec::new() }
         } else {
             self.sidebar_data()
         };
+        if !subs.is_empty() {
+            const SHOWN: usize = 7;
+            col = col.child(
+                div()
+                    .mt(s_rem(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pr(s_rem(4.))
+                    .child(Self::bind_sidebar_nav(
+                        heading("Subscriptions")
+                            .id("s-subs-head")
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(row_hover))
+                            .child(icon("ms-chevron-right").size(s_rem(16.)).text_color(p.text)),
+                        Route::Subscriptions,
+                        None,
+                        cx,
+                    ))
+                    .child(Self::bind_sidebar_nav(
+                        div()
+                            .id("s-manage")
+                            .px(s_rem(8.))
+                            .py(s_rem(4.))
+                            .rounded(s_rem(6.))
+                            .text_size(s_rem(12.))
+                            .text_color(p.text2)
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(row_hover).text_color(p.text))
+                            .child(t("Manage")),
+                        Route::Channels,
+                        None,
+                        cx,
+                    )),
+            );
+            let n = if self.subs_expanded { subs.len() } else { subs.len().min(SHOWN) };
+            for sub in subs.iter().take(n) {
+                let cid = sub.channel_id.clone();
+                let active = route == Route::Channel(cid.clone());
+                let row_id = format!("s-sub-{}", sub.channel_id);
+                col = col.child(Self::bind_sidebar_nav(
+                    row(
+                        SharedString::from(row_id),
+                        avatar(sub.avatar.as_deref(), px(20. * scale), &sub.name, cx),
+                        sub.name.clone(),
+                        active,
+                    )
+                    .h(s_rem(36.)),
+                    Route::Channel(cid.clone()),
+                    Some((cid, sub.name.clone())),
+                    cx,
+                ));
+            }
+            if subs.len() > SHOWN {
+                let expanded = self.subs_expanded;
+                col = col.child(
+                    row(
+                        "s-subs-more".into(),
+                        icon(if expanded { "ms-chevron-up" } else { "ms-chevron-down" })
+                            .size(s_rem(20.))
+                            .text_color(p.text)
+                            .into_any_element(),
+                        if expanded { t("Show fewer").into() } else { t("Show all channels").into() },
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.subs_expanded ^= true;
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+
+        col = col
+            .child(
+                div().mt(s_rem(10.)).flex().items_center().child(Self::bind_sidebar_nav(
+                    heading("You").id("s-you").cursor_pointer().hover(move |st| st.bg(row_hover)).child(icon("ms-chevron-right").size(s_rem(16.)).text_color(p.text)),
+                    Route::Library,
+                    None,
+                    cx,
+                )),
+            )
+            .child(entry("s-hist", "history", "History", Route::History, route == Route::History, cx))
+            .child(entry("s-pl", "list-video", "Playlists", Route::Library, route == Route::Library, cx));
+
         let account = !incognito && self.yt_playlist_session.is_some();
         let favorites = self.yt_playlists.as_deref().and_then(account_favorites);
         for pl in playlists {
@@ -3692,8 +4248,9 @@ impl AppView {
                 _ => Route::LocalPlaylist(pl.id),
             };
             let active = route == target;
+            let row_id = format!("s-lp-{}", pl.id);
             col = col.child(Self::bind_sidebar_nav(
-                row(SharedString::from(format!("s-lp-{}", pl.id)), ic(name, active), t(&pl.name).to_string(), active),
+                row(SharedString::from(row_id), ms_icon(name, active), t(&pl.name).to_string(), active),
                 target,
                 None,
                 cx,
@@ -3705,122 +4262,181 @@ impl AppView {
             col = col.child(entry("s-account-liked", "thumbs-up", "Liked videos", liked, active, cx));
         }
         col = col.child(entry("s-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, cx));
-
-        if !subs.is_empty() {
-            const SHOWN: usize = 7;
-            col = col.child(sep()).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pr_1()
-                    .child(heading("Subscriptions"))
-                    .child(Self::bind_sidebar_nav(
-                        div()
-                            .id("s-manage")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(p.text2)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).text_color(p.text))
-                            .child(t("Manage")),
-                        Route::Channels,
-                        None,
-                        cx,
-                    )),
-            );
-            let n = if self.subs_expanded { subs.len() } else { subs.len().min(SHOWN) };
-            for sub in subs.iter().take(n) {
-                let cid = sub.channel_id.clone();
-                let active = route == Route::Channel(cid.clone());
-                col = col.child(Self::bind_sidebar_nav(
-                    row(SharedString::from(format!("s-sub-{}", sub.channel_id)), avatar(sub.avatar.as_deref(), px(24.), &sub.name, cx), sub.name.clone(), active),
-                    Route::Channel(cid.clone()),
-                    Some((cid, sub.name.clone())),
-                    cx,
-                ));
-            }
-            if subs.len() > SHOWN {
-                let expanded = self.subs_expanded;
-                col = col.child(
-                    row(
-                        "s-subs-more".into(),
-                        icon(if expanded { "chevron-up" } else { "chevron-down" }).size_5().text_color(p.text).into_any_element(),
-                        if expanded { t("Show fewer").into() } else { tf!("Show {0} more", subs.len() - SHOWN) },
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.subs_expanded ^= true;
-                        cx.notify();
-                    })),
-                );
-            }
-        }
         if !s.hide_explore {
-            col = col.child(sep()).child(heading("Explore"));
+            col = col.child(div().mt(s_rem(10.)).child(heading("Explore")));
             let icons = ["music", "gamepad-2", "newspaper", "trophy", "radio", "shirt", "lightbulb"];
             for (i, (name, _)) in innertube::EXPLORE.iter().enumerate() {
                 let active = route == Route::Explore(i);
+                let row_id = format!("s-ex-{i}");
                 col = col.child(Self::bind_sidebar_nav(
-                    row(SharedString::from(format!("s-ex-{i}")), ic(icons.get(i).copied().unwrap_or("compass"), active), t(name).to_string(), active),
+                    row(SharedString::from(row_id), ms_icon(icons.get(i).copied().unwrap_or("tv"), active), t(name).to_string(), active),
                     Route::Explore(i),
                     None,
                     cx,
                 ));
             }
         }
-        col = col
-            .child(sep())
-            .child(entry("s-set", "settings", "Settings", Route::Settings, route == Route::Settings, cx));
-        col.into_any_element()
+
+        let user_row = if incognito {
+            row(
+                "s-user".into(),
+                icon("incognito").size(s_rem(20.)).text_color(p.text).into_any_element(),
+                t("You're incognito").to_string(),
+                false,
+            )
+            .h(s_rem(36.))
+            .on_click(|ev, window, cx| Self::open_incognito_menu(ev.position(), window, cx))
+        } else if !crate::api::auth::signed_in() {
+            row(
+                "s-user".into(),
+                ms_icon("circle-user", false),
+                t("Sign in").to_string(),
+                false,
+            )
+            .h(s_rem(36.))
+            .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
+        } else {
+            let acc = crate::api::auth::account().unwrap_or_default();
+            row(
+                "s-user".into(),
+                crate::ui::avatar(acc.avatar.as_deref(), px(20. * scale), &acc.name, cx),
+                acc.name.clone(),
+                false,
+            )
+            .h(s_rem(36.))
+            .on_click(move |ev, window, cx| Self::open_signed_in_menu(acc.clone(), ev.position(), window, cx))
+        };
+
+        let footer = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px(s_rem(10.))
+            .pt(s_rem(6.))
+            .pb(s_rem(10.))
+            .gap(s_rem(2.))
+            .child(entry("s-set", "settings", "Settings", Route::Settings, route == Route::Settings, cx))
+            .child(user_row);
+
+        let scroll_area = div()
+            .id("sidebar-scroll-area")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                if this.sidebar_hovered != *hovered {
+                    this.sidebar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(col)
+            .when(self.sidebar_hovered, |d| {
+                d.child(
+                    div().absolute().inset_0().child(
+                        gpui_kit::component::scroll::Scrollbar::vertical(&self.sidebar_scroll)
+                            .id("sidebar-scrollbar")
+                            .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+                )
+            });
+        let panel = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(s_rem(220.))
+            .h_full()
+            .overflow_hidden()
+            .bg(side_bg)
+            .child(header)
+            .child(scroll_area)
+            .child(footer);
+        if in_drawer {
+            let base: Hsla = if p.dark { rgb(0x181818).into() } else { p.surface };
+            let amb = if blur { player(cx).read(cx).ambient_frame.clone() } else { None };
+            div()
+                .relative()
+                .w(s_rem(220.))
+                .h_full()
+                .overflow_hidden()
+                .bg(base)
+                .when_some(amb, |d, frame| {
+                    d.child(img(frame).absolute().inset_0().size_full().object_fit(ObjectFit::Cover).opacity(0.45))
+                })
+                .child(panel)
+                .into_any_element()
+        } else if self.sidebar_animate {
+            panel
+                .with_animation(
+                    "sidebar-expand",
+                    Animation::new(std::time::Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    move |d, t| d.w(s_rem(68. + (220. - 68.) * t)),
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        }
     }
 
     /// The sidebar as a slide-over (watch pages and narrow windows).
     fn render_drawer(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.drawer_open || !self.menu_is_drawer(window) {
+        if (!self.drawer_open && !self.drawer_closing) || !self.menu_is_drawer(window) {
             return None;
         }
         let p = pal(cx);
-        let side = self.render_sidebar(true, cx);
+        let opening = self.drawer_open;
+        let side = self.render_sidebar(true, true, window, cx);
+        let scrim = div()
+            .id("drawer-scrim")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.45))
+            .when(opening, |d| {
+                d.occlude().on_click(cx.listener(|this, _, _, cx| {
+                    this.close_drawer(cx);
+                }))
+            })
+            .with_animation(
+                if opening { "drawer-scrim-in" } else { "drawer-scrim-out" },
+                Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
+                move |d, t| d.opacity(if opening { t } else { 1. - t }),
+            );
+        let drawer = div()
+            .id("drawer")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .border_r_1()
+            .border_color(p.border)
+            .shadow_2xl()
+            .occlude()
+            .child(side)
+            .with_animation(
+                if opening { "drawer-slide-in" } else { "drawer-slide-out" },
+                Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
+                move |d, t| d.left(px(if opening { -250. * (1. - t) } else { -250. * t })),
+            );
         Some(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .top(px(56.))
-                // like youtube.com, the menu slides in over a fading scrim (the animations
-                // run once per opening: a closed drawer drops their state)
+                .top_0()
+                .child(scrim)
+                .child(drawer)
                 .child(
                     div()
-                        .id("drawer-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.drawer_open = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .id("drawer")
                         .absolute()
                         .top_0()
-                        .bottom_0()
-                        .bg(p.bg)
-                        .border_r_1()
-                        .border_color(p.border)
-                        .shadow_2xl()
+                        .right_0()
+                        .h(px(56.))
+                        .flex()
+                        .items_center()
                         .occlude()
-                        .child(side)
-                        .with_animation(
-                            "drawer-slide-in",
-                            Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
-                            |d, t| d.left(px(-250. * (1. - t))),
-                        ),
+                        .child(window_controls(window.is_maximized(), cx)),
                 )
                 .into_any_element(),
         )
@@ -3964,10 +4580,11 @@ impl AppView {
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let d = self.dialog.as_ref()?;
-        let wide = matches!(d, Dialog::SignIn | Dialog::WebSignIn);
+        let wide = matches!(d, Dialog::SignIn | Dialog::WebSignIn | Dialog::SwitchAccount);
         let body: AnyElement = match d {
             Dialog::SignIn => self.render_sign_in(cx),
             Dialog::WebSignIn => self.render_web_sign_in(cx),
+            Dialog::SwitchAccount => self.render_switch_account(cx),
             Dialog::SaveToPlaylist(v) => {
                 let v = v.clone();
                 let hide_local = store::settings_snapshot().only_youtube_playlists_in_save && crate::api::auth::signed_in();
@@ -4346,6 +4963,7 @@ impl Render for AppView {
             ui.drawer_open = drawer_open;
             ui.header_inset = header_inset;
         }
+        let full_sidebar_docked = !fullscreen && !is_watch && vp.width >= px(RAIL_BELOW) && ui.sidebar_open;
         let mut root = div()
             .image_cache(self.images.clone())
             .id("app-root")
@@ -4357,6 +4975,7 @@ impl Render for AppView {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
+            .line_height(relative(1.25))
             .font_family(crate::ui::APP_FONT)
             .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
             .on_key_down(cx.listener(Self::on_key))
@@ -4440,7 +5059,7 @@ impl Render for AppView {
                 // on watch pages and very narrow windows the menu is only the drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), cx))
+                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), false, window, cx))
             };
             let incognito_banner = crate::incognito::active().then(|| {
                 div()
@@ -4492,23 +5111,37 @@ impl Render for AppView {
                             .right_0()
                             .flex()
                             .flex_col()
-                            .child(self.render_topbar(true, window, cx))
+                            .child(self.render_topbar(true, false, window, cx))
                             .children(self.render_tabs(true, cx))
                             .children(incognito_banner),
                     );
+                if super::music::on(cx) && !is_shorts {
+                    root = root.child(self.music_bar.clone());
+                }
             } else {
-                root = root.child(self.render_topbar(false, window, cx)).children(self.render_tabs(false, cx)).children(incognito_banner).child(
+                let sidebar_visible = sidebar.is_some();
+                let mut main_col = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(p.bg)
+                    .child(self.render_topbar(false, sidebar_visible, window, cx))
+                    .children(self.render_tabs(false, cx))
+                    .children(incognito_banner)
+                    .child(page_area.flex_1().min_h_0().w_full());
+                if super::music::on(cx) && !is_shorts {
+                    main_col = main_col.child(self.music_bar.clone());
+                }
+                root = root.child(
                     div()
                         .flex()
                         .flex_1()
                         .min_h_0()
                         .children(sidebar)
-                        .child(page_area.flex_1().min_w_0().h_full()),
+                        .child(main_col),
                 );
-            }
-            // Shorts keep their own player
-            if super::music::on(cx) && !is_shorts {
-                root = root.child(self.music_bar.clone());
             }
             {
                 // a smaller window keeps the mini player on screen

@@ -550,6 +550,7 @@ impl Player {
             ("vid", if self.video_track_active() { "auto" } else { "no" }),
             ("hwdec", hw),
             ("keep-open", "yes"),
+            ("loop-file", if self.loop_video { "inf" } else { "no" }),
             ("idle", "yes"),
             ("ytdl", "no"),
             ("terminal", "no"),
@@ -1728,6 +1729,7 @@ impl Player {
             self.error = Some(e.to_string());
         } else {
             self.preloaded_until = opening;
+            self.sync_loop_file();
         }
         cx.notify();
     }
@@ -1798,6 +1800,7 @@ impl Player {
             self.continue_prompt = false;
         }
         self.loop_video = s.loop_video;
+        self.sync_loop_file();
         if let Some(m) = &self.mpv {
             let hw_mode = if cfg!(windows) { "d3d11va-copy,auto-copy" } else { "auto-copy" };
             m.set("hwdec", if s.hwdec { hw_mode } else { "no" });
@@ -1908,7 +1911,12 @@ impl Player {
         if q > 0 && store::settings_snapshot().remember_quality {
             store::update_settings(|s| s.default_quality = q);
         }
+        let already_running = self.quality == q || (q > 0 && self.quality == 0 && self.current_height() == q);
         self.quality = q;
+        if already_running {
+            cx.notify();
+            return;
+        }
         let t = self.time;
         self.load_current(Some(t), true, cx);
     }
@@ -2130,7 +2138,7 @@ impl Player {
     fn seek_interactive_from(&mut self, t: f64, from: f64) {
         // Snap to keyframes on scrub/jump outside already-buffered window or >= 3s jumps
         // so seeking responds immediately instead of decoding an entire GOP.
-        let jump = !self.is_buffered(t) || (t - from).abs() >= 3.0;
+        let jump = t > 15.0 && (t - from).abs() > 15.0 && !self.is_buffered(t);
         self.seek_from(t, from, if jump { "absolute+keyframes" } else { "absolute+exact" });
     }
 
@@ -2224,10 +2232,9 @@ impl Player {
     }
 
     pub fn show_keyboard_feedback(&mut self, feedback: KeyboardFeedback, cx: &mut Context<Self>) {
-        // seeking again the same way adds up while the last one still shows
-        // ("10 seconds"), like youtube.com; anything else starts afresh
+        // seeking again adds up across both directions while the last one still shows
         let feedback = match (self.keyboard_feedback(), feedback) {
-            (Some(KeyboardFeedback::Seek(before)), KeyboardFeedback::Seek(by)) if before * by > 0.0 => {
+            (Some(KeyboardFeedback::Seek(before)), KeyboardFeedback::Seek(by)) => {
                 KeyboardFeedback::Seek(before + by)
             }
             (_, feedback) => {
@@ -2237,6 +2244,7 @@ impl Player {
         };
         let shown = match feedback {
             KeyboardFeedback::Play | KeyboardFeedback::Pause | KeyboardFeedback::Mute(_) => 450,
+            KeyboardFeedback::Seek(_) => 1500,
             _ => 700,
         };
         let hide = cx.spawn(async move |this, cx| {
@@ -2327,14 +2335,11 @@ impl Player {
     }
 
     /// Press-and-hold: plays at 2x until `end_boost`, without touching the saved speed.
-    pub fn start_boost(&mut self, cx: &mut App) {
-        if self.boost.is_some() || self.video.is_none() {
+    pub fn start_boost(&mut self, _cx: &mut App) {
+        if self.boost.is_some() || self.video.is_none() || self.paused {
             return;
         }
         self.boost = Some(self.speed);
-        if self.paused {
-            self.set_paused(false, cx);
-        }
         if let Some(m) = &self.mpv {
             m.set_f64("speed", (self.speed * 2.0).clamp(2.0, 4.0));
         }
@@ -2450,8 +2455,17 @@ impl Player {
         self.set_speed(next * 0.25);
     }
 
+    fn sync_loop_file(&self) {
+        if let Some(m) = &self.mpv {
+            let live = self.video.as_ref().is_some_and(|v| v.is_live)
+                || self.streams.as_ref().is_some_and(|info| info.is_live);
+            m.set("loop-file", if self.loop_video && !live { "inf" } else { "no" });
+        }
+    }
+
     pub fn set_loop(&mut self, l: bool) {
         self.loop_video = l;
+        self.sync_loop_file();
     }
 
     pub fn frame_step(&mut self, forward: bool) {

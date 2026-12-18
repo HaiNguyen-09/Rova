@@ -1591,7 +1591,7 @@ mod sb_tests {
     fn live_storyboard() {
         let s = get_streams("dQw4w9WgXcQ").unwrap();
         let sb = s.storyboard.expect("no storyboard");
-        let (url, c, r) = sb.frame_at(60.0, s.length_secs as f64).unwrap();
+        let (url, c, r, _) = sb.frame_at(60.0, s.length_secs as f64).unwrap();
         println!("{url} {c} {r}");
         let (st, b) = match crate::api::http::get_bytes(&url, &[]) { Ok(b) => (200, b.len()), Err(e) => { println!("{e}"); (0, 0) } };
         println!("status {st} bytes {b}");

@@ -235,8 +235,8 @@ pub struct Storyboard {
 }
 
 impl Storyboard {
-    /// Returns (sheet url, column, row) for a time.
-    pub fn frame_at(&self, secs: f64, duration: f64) -> Option<(String, u32, u32)> {
+    /// Returns (sheet url, column, row, sheet_rows) for a time.
+    pub fn frame_at(&self, secs: f64, duration: f64) -> Option<(String, u32, u32, u32)> {
         if self.count == 0 || self.cols == 0 || self.rows == 0 {
             return None;
         }
@@ -251,7 +251,9 @@ impl Storyboard {
         let per = self.cols * self.rows;
         let sheet = idx / per;
         let within = idx % per;
-        Some((self.url_template.replace("$M", &sheet.to_string()), within % self.cols, within / self.cols))
+        let sheet_frames = (self.count - sheet * per).min(per);
+        let sheet_rows = sheet_frames.div_ceil(self.cols).clamp(1, self.rows);
+        Some((self.url_template.replace("$M", &sheet.to_string()), within % self.cols, within / self.cols, sheet_rows))
     }
 }
 
@@ -333,4 +335,29 @@ pub struct ChatBatch {
     pub next: Option<String>,
     /// how long to wait before asking for more
     pub timeout_ms: u64,
+}
+
+#[cfg(test)]
+mod storyboard_tests {
+    use super::Storyboard;
+
+    #[test]
+    fn frame_at_reports_actual_rows_for_full_and_partial_last_sheets() {
+        let sb = Storyboard {
+            url_template: "https://example.com/M$M.jpg".into(),
+            width: 160,
+            height: 90,
+            count: 37,
+            cols: 5,
+            rows: 5,
+            interval_ms: 2000,
+        };
+        let (url0, col0, row0, rows0) = sb.frame_at(12.0, 74.0).unwrap();
+        assert_eq!(url0, "https://example.com/M0.jpg");
+        assert_eq!((col0, row0, rows0), (1, 1, 5));
+
+        let (url1, col1, row1, rows1) = sb.frame_at(70.0, 74.0).unwrap();
+        assert_eq!(url1, "https://example.com/M1.jpg");
+        assert_eq!((col1, row1, rows1), (0, 2, 3));
+    }
 }

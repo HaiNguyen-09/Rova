@@ -339,8 +339,12 @@ impl HomePage {
                         if !subs.is_empty() {
                             let (mut feed, oldest) = crate::feed::cached_feed(None);
                             let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);
+                            let mut failed = 0;
                             if feed.is_empty() || stale {
-                                feed = crate::feed::refresh(None, |_, _| {}).0;
+                                (feed, failed) = crate::feed::refresh(None, |_, _| {});
+                            }
+                            if feed.is_empty() && failed > 0 {
+                                anyhow::bail!("network error");
                             }
                             // only the subscriptions: popular videos from unrelated channels mixed
                             // in here read as random videos in the feed
@@ -350,14 +354,18 @@ impl HomePage {
                         }
                     }
                     // no subscriptions: popular from several categories, interleaved
-                    let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
+                    let lists: Vec<Option<Vec<Item>>> = std::thread::scope(|s| {
                         let hs: Vec<_> = EXPLORE
                             .iter()
                             .take(4)
-                            .map(|(_, id)| s.spawn(move || innertube::explore(id).map(|p| p.items).unwrap_or_default()))
+                            .map(|(_, id)| s.spawn(move || innertube::explore(id).ok().map(|p| p.items)))
                             .collect();
-                        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+                        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
                     });
+                    if lists.iter().all(|l| l.is_none()) {
+                        anyhow::bail!("network error");
+                    }
+                    let lists: Vec<Vec<Item>> = lists.into_iter().map(Option::unwrap_or_default).collect();
                     let mut out = Vec::new();
                     let mut iters: Vec<_> = lists.into_iter().map(|l| l.into_iter().filter(|i| matches!(i, Item::Video(_)))).collect();
                     let mut seen = std::collections::HashSet::new();
@@ -510,7 +518,16 @@ impl Render for HomePage {
         let s = store::settings_snapshot();
         let rem = window.rem_size();
         let width = content_width(cx);
-        let (columns, card_width) = grid_columns(width, 300.0, rem);
+        let scale = s.ui_scale.clamp(0.75, 1.5);
+        let (columns, card_width) = {
+            let vp_w = cx.global::<crate::ui::app::UiState>().viewport.width;
+            let ref_w = (vp_w - px(68. * scale) - px(48.)).max(width);
+            let cols = grid_columns(ref_w, 340.0 * scale, rem).0;
+            let cols = if s.grid_columns == 0 && cols > 4 { 4 } else { cols };
+            let gap = f32::from(rem);
+            let card = (f32::from(width) - gap * (cols as f32 - 1.0)) / cols as f32;
+            (cols, px(card.floor() - 1.0))
+        };
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
@@ -540,17 +557,15 @@ impl Render for HomePage {
                     .into_any_element(),
             );
         }
-        if !s.hide_explore {
-            for (i, (name, _)) in EXPLORE.iter().enumerate() {
-                chips.push(
-                    chip(SharedString::from(format!("chip-{i}")), t(name), self.chip == i + 1, cx)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.chip = i + 1;
-                            this.load(cx);
-                        }))
-                        .into_any_element(),
-                );
-            }
+        for (i, (name, _)) in EXPLORE.iter().enumerate() {
+            chips.push(
+                chip(SharedString::from(format!("chip-{i}")), t(name), self.chip == i + 1, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chip = i + 1;
+                        this.load(cx);
+                    }))
+                    .into_any_element(),
+            );
         }
         if self.chip == MUSIC_CHIP {
             let on = crate::ui::music::on(cx);

@@ -103,10 +103,10 @@ pub fn text_shadow_color(p: Pal) -> Hsla {
 
 /// Higher-contrast secondary text color for text sitting over the ambient glow.
 pub fn ambient_text2(p: Pal) -> Hsla {
-    if p.dark { hsla(0., 0., 0.92, 0.92) } else { hsla(0., 0., 0.12, 0.9) }
+    if p.dark { hsla(0., 0., 0.92, 0.92) } else { p.text2 }
 }
 
-/// Renders `fg` with a real glyph-shaped text drop shadow underneath when `enabled` is true.
+/// Renders `fg` with a crisp glyph-shaped text drop shadow underneath in dark mode.
 /// Font size, weight, and width are inherited from the outer element.
 pub fn shadowed_text(
     text: String,
@@ -116,7 +116,7 @@ pub fn shadowed_text(
     clamp_lines: Option<usize>,
     truncate: bool,
 ) -> Div {
-    if !enabled {
+    if !enabled || !p.dark {
         return div().child(fg);
     }
     div()
@@ -145,7 +145,7 @@ pub fn ui_rem_size() -> Pixels {
 
 pub const APP_FONT: &str = "Google Sans";
 
-pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     let s = crate::store::settings_snapshot();
     let dark = match s.theme.as_str() {
         "light" => false,
@@ -154,6 +154,13 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     };
     let p = Pal::new(dark, s.accent);
     cx.set_global(p);
+    if let Some(w) = window.as_deref_mut() {
+        w.set_background_appearance(if s.sidebar_blur {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        });
+    }
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
         if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light },
@@ -398,7 +405,35 @@ pub fn empty_state(icon_name: &str, title: &str, subtitle: &str, cx: &App) -> Di
         .child(div().text_sm().text_color(p.text2).max_w(px(480.)).text_center().child(subtitle.to_string()))
 }
 
+fn is_network_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "network",
+        "dns",
+        "connect",
+        "connection",
+        "offline",
+        "unreachable",
+        "timed out",
+        "timeout",
+        "lookup",
+        "resolve",
+        "hyper",
+        "reqwest",
+        "error sending request",
+        "os error 11001",
+        "os error 10051",
+        "os error 10065",
+        "no such host",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
 pub fn error_state(err: &str, cx: &App) -> Div {
+    if is_network_error(err) {
+        return empty_state("ms-wifi-off", "No internet connection", "", cx);
+    }
     empty_state("circle-alert", "Something went wrong", &friendly_error(err), cx)
 }
 
@@ -468,11 +503,20 @@ pub(crate) fn thumbnail_corner_scale() -> f32 {
 
 pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyElement {
     let p = pal(cx);
-    if crate::store::settings_snapshot().hide_channel_avatars {
+    let s = crate::store::settings_snapshot();
+    if s.hide_channel_avatars {
         return div().size(size).flex_none().into_any_element();
     }
+    let scale = s.ui_scale.clamp(0.75, 1.5);
+    let needed = (f32::from(size) * scale * 2.0).ceil() as u32;
+    let bucket = match needed {
+        0..=96 => 96,
+        97..=176 => 176,
+        177..=240 => 240,
+        _ => 480,
+    };
     match url {
-        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u)))
+        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar_px(u, bucket)))
             .size(size)
             .flex_none()
             .rounded_full()
@@ -510,12 +554,13 @@ pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
 pub const BRAND_PINK: u32 = 0xF0307E;
 pub const BRAND_VIOLET: u32 = 0x7A3CF5;
 
-/// The Rova app logo rendered from the crisp vector icon at exact physical pixels.
-pub fn logo(size: Pixels, scale: f32) -> Img {
-    let px_w = (f32::from(size) * scale.max(1.0)).round().clamp(16.0, 512.0) as u32;
-    img(SharedString::from(format!("brand/union-{px_w}.svg")))
+/// The Rova app logo rendered from the crisp vector SVG with theme-aware tinting.
+pub fn logo(size: Pixels, cx: &App) -> Svg {
+    let p = pal(cx);
+    svg()
+        .path("brand/union.svg")
         .size(size)
-        .object_fit(ObjectFit::Contain)
+        .text_color(if p.dark { rgb(0xffffff) } else { rgb(0x000000) })
         .flex_none()
 }
 

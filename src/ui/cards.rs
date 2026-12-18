@@ -336,6 +336,7 @@ pub fn card_hover_bg(p: Pal) -> Hsla {
 /// reaches past the card's edges so the thumbnail isn't flush with it, as on YouTube.
 fn hover_backdrop(cx: &App) -> impl IntoElement {
     let p = pal(cx);
+    let hover_radius = px(12.0 * thumbnail_corner_scale() + 8.0);
     div()
         .id("card-hover")
         .absolute()
@@ -343,7 +344,7 @@ fn hover_backdrop(cx: &App) -> impl IntoElement {
         .bottom(px(-8.))
         .left(px(-8.))
         .right(px(-8.))
-        .rounded_xl()
+        .rounded(hover_radius)
         .bg(card_hover_bg(p))
         .invisible()
         .group_hover("card", |s| s.visible())
@@ -480,10 +481,11 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap_1()
+                        .gap_0p5()
                         .child(
                             video_title(SharedString::from(format!("vct-{}", v.id)), title)
                                 .text_base()
+                                .line_height(relative(1.25))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text),
                         )
@@ -493,6 +495,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                 div()
                                     .id(SharedString::from(format!("vn-{}", v.id)))
                                     .text_sm()
+                                    .line_height(relative(1.2))
                                     .text_color(p.text2)
                                     .hover(move |s| s.text_color(p.text))
                                     .truncate()
@@ -508,7 +511,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("vcn-{}", v.id)), v.channel_name.clone())),
                             )
                         })
-                        .child(div().text_sm().text_color(p.text2).truncate().child(meta))
+                        .child(div().text_sm().line_height(relative(1.2)).text_color(p.text2).truncate().child(meta))
                         .children(members_only_label(v, p)),
                 )
                 .child(more_button(SharedString::from(format!("vm-{}", v.id)), v, cx)),
@@ -552,9 +555,10 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .flex_col()
+                        .gap_0p5()
                         .flex_1()
                         .min_w_0()
-                        .child(video_title(SharedString::from(format!("sct-{}", v.id)), title).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text))
+                        .child(video_title(SharedString::from(format!("sct-{}", v.id)), title).text_sm().line_height(relative(1.25)).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
                         .when_some(v.views_text.clone(), |d, vt| d.child(div().text_xs().text_color(p.text2).child(vt))),
                 )
                 .child(more_button(SharedString::from(format!("sm-{}", v.id)), v, cx)),
@@ -595,12 +599,12 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     div()
                         .flex()
                         .gap_2()
-                        .child(video_title(SharedString::from(format!("vrt-{}", v.id)), title).flex_1().text_lg().text_color(p.text))
+                        .child(video_title(SharedString::from(format!("vrt-{}", v.id)), title).flex_1().text_lg().line_height(relative(1.25)).text_color(p.text))
                         .child(more_button(SharedString::from(format!("vrm-{}", v.id)), v, cx)),
                 )
                 .child(div().text_xs().text_color(p.text2).child(meta))
@@ -677,8 +681,8 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
         .flex()
         .gap_2()
         .w_full()
-        .p_1()
-        .rounded_lg()
+        .p(px(4.))
+        .rounded(px(8.0 * thumbnail_corner_scale() + 4.0))
         .cursor_pointer()
         .group("card")
         .when(active, |d| d.bg(p.hover))
@@ -701,7 +705,7 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     crate::ui::shadowed_text(
                         title.clone(),
@@ -712,6 +716,7 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                         false,
                     )
                     .text_sm()
+                    .line_height(relative(1.22))
                     .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child({
@@ -720,6 +725,7 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                     div()
                         .id(SharedString::from(format!("crc-{}", v.id)))
                         .text_xs()
+                        .line_height(relative(1.2))
                         .text_color(sub_color)
                         .truncate()
                         .when(cid.is_some(), |d| d.cursor_pointer().hover(move |s| s.text_color(p.text)))
@@ -749,7 +755,8 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                         None,
                         true,
                     )
-                    .text_xs(),
+                    .text_xs()
+                    .line_height(relative(1.2)),
                 )
                 .children(members_only_label(v, p)),
         )
@@ -851,6 +858,14 @@ fn set_subscribed(c: &ChannelItem, on: bool, cx: &mut App) {
 /// bell (it rings once on subscribing) and a menu to unsubscribe from, so one
 /// stray click doesn't drop the channel.
 pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx: &App) -> AnyElement {
+    subscribe_button_styled(id, c, subscribed, false, cx)
+}
+
+pub fn subscribe_button_transparent(id: SharedString, c: &ChannelItem, subscribed: bool, cx: &App) -> AnyElement {
+    subscribe_button_styled(id, c, subscribed, true, cx)
+}
+
+fn subscribe_button_styled(id: SharedString, c: &ChannelItem, subscribed: bool, transparent_idle: bool, cx: &App) -> AnyElement {
     let p = pal(cx);
     let c = c.clone();
     let subscribed = !crate::incognito::active() && subscribed;
@@ -865,7 +880,13 @@ pub fn subscribe_button(id: SharedString, c: &ChannelItem, subscribed: bool, cx:
             .into_any_element(),
         None => bell.into_any_element(),
     };
-    let sub_bg = if p.dark { hsla(0., 0., 0.36, 0.5) } else { hsla(0., 0., 0.92, 0.5) };
+    let sub_bg = if transparent_idle {
+        hsla(0., 0., 0., 0.)
+    } else if p.dark {
+        hsla(0., 0., 0.36, 0.5)
+    } else {
+        hsla(0., 0., 0.92, 0.5)
+    };
     let sub_hover = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
     let sub_active = if p.dark { hsla(0., 0., 0.56, 0.6) } else { hsla(0., 0., 0.78, 0.6) };
     div()
@@ -982,22 +1003,11 @@ pub fn playlist_card(pl: &PlaylistItem, width: Pixels, cx: &mut App) -> AnyEleme
 pub fn playlist_thumb(thumb: Option<String>, count: Option<String>, w: Pixels, h: Pixels, cx: &App) -> Div {
     let p = pal(cx);
     let scale = thumbnail_corner_scale();
-    let radius = rems(0.75 * scale);
+    let radius = px(12.0 * scale);
     div()
         .relative()
         .w(w)
         .h(h)
-        .pt_2()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(12.))
-                .right(px(12.))
-                .h_4()
-                .rounded_t(rems(0.5 * scale))
-                .bg(p.hover),
-        )
         .child(
             div()
                 .relative()
@@ -1033,8 +1043,8 @@ pub fn playlist_row(pl: &PlaylistItem, thumb_w: Pixels, cx: &mut App) -> AnyElem
         .flex()
         .gap_4()
         .w_full()
-        .p_1()
-        .rounded_lg()
+        .p(px(4.))
+        .rounded(px(12.0 * thumbnail_corner_scale() + 4.0))
         .cursor_pointer()
         .hover(move |s| s.bg(card_hover_bg(p)))
         .on_click(move |_, window, cx| {
@@ -1074,9 +1084,9 @@ pub fn grid(items: Vec<AnyElement>, _avail: Pixels) -> Div {
 
 pub fn grid_row_gap() -> Pixels {
     px(match store::settings_snapshot().density.as_str() {
-        "compact" => 20.,
-        "comfortable" => 48.,
-        _ => 36.,
+        "compact" => 12.,
+        "comfortable" => 32.,
+        _ => 20.,
     })
 }
 

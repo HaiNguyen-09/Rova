@@ -163,6 +163,8 @@ mod avatar_tests {
     #[test]
     fn avatar_size() {
         assert_eq!(super::limit_avatar("https://yt3.ggpht.com/abc=s900-c-k-c0x00ffffff-no-rj"), "https://yt3.ggpht.com/abc=s240-c-k-c0x00ffffff-no-rj");
+        assert_eq!(super::limit_avatar_px("https://yt3.ggpht.com/abc=s900-c-k-c0x00ffffff-no-rj", 96), "https://yt3.ggpht.com/abc=s96-c-k-c0x00ffffff-no-rj");
+        assert_eq!(super::limit_avatar_px("https://yt3.ggpht.com/abc=s900-c-k-c0x00ffffff-no-rj", 480), "https://yt3.ggpht.com/abc=s480-c-k-c0x00ffffff-no-rj");
         assert_eq!(super::limit_avatar("https://yt3.ggpht.com/abc=s88-c-k"), "https://yt3.ggpht.com/abc=s88-c-k");
         assert_eq!(super::limit_avatar("https://i.ytimg.com/vi/x/hq720.jpg"), "https://i.ytimg.com/vi/x/hq720.jpg");
     }
@@ -202,20 +204,25 @@ pub fn small_thumb(v: &Value) -> Option<String> {
         .map(fix_url)
 }
 
-/// Channel avatars come as 900x900 but are drawn at 24-160 px: ask for 240 px.
-pub fn limit_avatar(u: &str) -> String {
+/// Channel avatars come as 900x900; ask for the smallest bucket >= needed size (up to 480).
+pub fn limit_avatar_px(u: &str, max_px: u32) -> String {
     if !(u.contains("yt3.ggpht.com") || u.contains("yt3.googleusercontent.com")) {
         return u.to_string();
     }
-    // "...=s900-c-k-c0x00ffffff-no-rj" -> "...=s240-c-k-c0x00ffffff-no-rj"
+    let cap = max_px.clamp(64, 480);
     if let Some(i) = u.rfind("=s") {
         let rest = &u[i + 2..];
         let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits > 0 && rest[..digits].parse::<u32>().map(|n| n > 240).unwrap_or(false) {
-            return format!("{}=s240{}", &u[..i], &rest[digits..]);
+        if digits > 0 && rest[..digits].parse::<u32>().map(|n| n > cap).unwrap_or(false) {
+            return format!("{}=s{cap}{}", &u[..i], &rest[digits..]);
         }
     }
     u.to_string()
+}
+
+/// Channel avatars come as 900x900 but are drawn at 24-160 px: ask for 240 px.
+pub fn limit_avatar(u: &str) -> String {
+    limit_avatar_px(u, 240)
 }
 
 pub fn fix_url(u: &str) -> String {

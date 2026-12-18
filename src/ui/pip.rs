@@ -305,12 +305,18 @@ impl Render for PipView {
         let menu = crate::ui::app::menu_element(window, cx);
         let show_top = self.view.read(cx).controls_visible_now(cx);
         let pip_player = self.player.clone();
+        let pip_view = self.view.clone();
         div()
             .id("pip")
             .group("pip")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            .on_hover(move |h, _, cx| {
+                if !*h {
+                    pip_view.update(cx, |v, cx| v.clear_hover(cx));
+                }
+            })
             .relative()
             .size_full()
             .bg(black())
@@ -415,6 +421,11 @@ mod win_aspect {
         fn InvalidateRect(hwnd: isize, rect: *const Rect, erase: i32) -> i32;
     }
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const u32, size: u32) -> i32;
+    }
+
     const GWLP_WNDPROC: i32 = -4;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOPMOST: isize = 0x00000008;
@@ -455,7 +466,11 @@ mod win_aspect {
         }
         // Promote PiP from WS_EX_TOOLWINDOW to WS_EX_APPWINDOW so it gets its own
         // taskbar entry (grouped under Rova) while remaining always-on-top.
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
         unsafe {
+            let none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none, std::mem::size_of::<u32>() as u32);
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let new_ex = (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW | WS_EX_TOPMOST;
             if new_ex != ex {

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 168;
-pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (208, "Large")];
+pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 200;
+pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(150, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (240, "Large")];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -103,6 +103,7 @@ pub struct Settings {
     pub external_player: String,
     // appearance / player customization
     pub ui_scale: f32,
+    pub sidebar_blur: bool,
     pub density: String,
     pub thumb_radius: f32,
     pub caption_size: u32,
@@ -271,6 +272,7 @@ impl Default for Settings {
             download_name: String::new(),
             external_player: String::new(),
             ui_scale: 1.0,
+            sidebar_blur: true,
             density: "default".into(),
             thumb_radius: 12.0,
             caption_size: 40,
@@ -1858,6 +1860,15 @@ mod settings_tests {
         update_settings(|_| {});
         assert!(!load_settings().continue_watching_prompt);
         update_settings(|s| s.continue_watching_prompt = true);
+    }
+
+    #[test]
+    fn sidebar_blur_defaults_true_and_persists() {
+        init();
+        assert!(Settings::default().sidebar_blur);
+        update_settings(|s| s.sidebar_blur = false);
+        assert!(!load_settings().sidebar_blur);
+        update_settings(|s| s.sidebar_blur = true);
     }
 
     #[test]

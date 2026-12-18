@@ -739,7 +739,7 @@ impl Mpv {
     pub fn set_render_size(&self, w: u32, h: u32) {
         let mut t = self.render.target.lock();
         let w = ((w.clamp(16, 3840) + 15) / 16) * 16;
-        let h = ((h.clamp(16, 2160) + 1) / 2) * 2;
+        let h = h.clamp(16, 2160);
         if *t != (w, h) {
             *t = (w, h);
             drop(t);

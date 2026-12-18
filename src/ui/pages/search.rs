@@ -369,11 +369,12 @@ impl Render for SearchPage {
                             ).into_any_element()
                         }
                     };
-                    div().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
+                    div().w_full().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
                 })
                 .absolute()
                 .inset_0()
                 .px_6()
+                .pt_2()
                 .pb_24()
                 .into_any_element()
             }
