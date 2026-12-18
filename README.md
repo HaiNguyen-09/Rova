@@ -12,7 +12,6 @@
 <p align="center">
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
-  <a href="#performance">Performance</a> ·
   <a href="#building">Building</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="#credits">Credits</a>
