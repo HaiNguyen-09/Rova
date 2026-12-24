@@ -6,38 +6,36 @@ use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Section {
+enum Group {
+    Appearance,
     General,
-    Player,
-    Premium,
-    Tweaks,
+    Playback,
+    Captions,
+    Shorts,
     SponsorBlock,
     Content,
-    Subscriptions,
-    Privacy,
-    Network,
+    SubscriptionsPrivacy,
     Downloads,
+    Network,
     Data,
-    About,
 }
 
-const SECTIONS: &[(Section, &str, &str)] = &[
-    (Section::General, "General", "palette"),
-    (Section::Player, "Player", "circle-play"),
-    (Section::Premium, "Premium features", "sparkles"),
-    (Section::Tweaks, "Tweaks", "sliders-horizontal"),
-    (Section::SponsorBlock, "SponsorBlock & DeArrow", "shield-check"),
-    (Section::Content, "Content filters", "funnel"),
-    (Section::Subscriptions, "Subscriptions", "tv"),
-    (Section::Privacy, "Privacy", "lock"),
-    (Section::Network, "Backend & network", "network"),
-    (Section::Downloads, "Downloads", "download"),
-    (Section::Data, "Import / export", "database"),
-    (Section::About, "About", "info"),
+const GROUPS: &[(Group, &str, &str)] = &[
+    (Group::Appearance, "Appearance", "palette"),
+    (Group::General, "General", "circle-user"),
+    (Group::Playback, "Playback", "circle-play"),
+    (Group::Captions, "Captions", "captions"),
+    (Group::Shorts, "Shorts", "zap"),
+    (Group::SponsorBlock, "SponsorBlock & DeArrow", "shield-check"),
+    (Group::Content, "Content filters", "funnel"),
+    (Group::SubscriptionsPrivacy, "Subscriptions & privacy", "tv"),
+    (Group::Downloads, "Downloads", "download"),
+    (Group::Network, "Network", "network"),
+    (Group::Data, "Data", "database"),
 ];
 
 pub struct SettingsPage {
-    section: Section,
+    group: Group,
     scroll: ScrollHandle,
     inputs: Vec<(&'static str, &'static str, Entity<InputState>)>,
     keyword: Entity<InputState>,
@@ -120,7 +118,7 @@ impl SettingsPage {
             }
         }));
         let mut page = Self {
-            section: Section::General,
+            group: Group::Appearance,
             scroll: ScrollHandle::new(),
             inputs,
             keyword,
@@ -136,7 +134,17 @@ impl SettingsPage {
         };
         page.load_sb_stats(cx);
         page.check_tools(cx);
-        page.section = Section::General;
+        if crate::api::auth::signed_in()
+            && crate::api::auth::stored_account().is_some_and(|a| a.email.is_none())
+        {
+            cx.spawn(async move |_, cx| {
+                let updated = blocking(crate::api::auth::ensure_account_email).await;
+                if updated {
+                    let _ = cx.update(|cx| cx.refresh_windows());
+                }
+            })
+            .detach();
+        }
         page
     }
 
@@ -202,14 +210,43 @@ fn after_change(id: &str, window: &mut Window, cx: &mut App) {
     crate::ui::app::refresh_all_pages(cx);
 }
 
+fn sub_group<T>(label: &str, cx: &mut Context<T>, build: impl FnOnce(&mut Context<T>) -> Div) -> Option<Div> {
+    let searching = QUERY.with(|q| !q.borrow().is_empty());
+    let before = HITS.with(|h| h.get());
+    let body = build(cx);
+    let after = HITS.with(|h| h.get());
+    if searching && after == before {
+        return None;
+    }
+    let p = pal(cx);
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_2()
+                    .pb_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text2)
+                    .child(t(label).to_uppercase()),
+            )
+            .child(body),
+    )
+}
+
 fn card(cx: &App) -> Div {
     let p = pal(cx);
+    CARD_ROW_INDEX.with(|n| n.set(0));
     div().flex().flex_col().rounded_xl().bg(p.surface).px_5().py_2()
 }
 
 thread_local! {
     /// Lower-case settings search text while rendering (rows that don't match hide).
     static QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Index of the next visible row inside the current `card()` so dividers only go between rows.
+    static CARD_ROW_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, CAPTION_SIZES};
@@ -226,7 +263,7 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .py_0p5()
         .font_family(crate::player::controller::caption_font(&s.caption_font))
         // the player's caption size is for a 720p frame; this box is about a third of that
-        .text_size(px(s.caption_size as f32 * 0.45))
+        .text_size(px(s.caption_size as f32 * crate::player::controller::caption_font_scale(&s.caption_font) * 0.45))
         .text_color(rgba(s.caption_color, s.caption_opacity))
         .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)))
         .child(t("Captions look like this"));
@@ -283,6 +320,11 @@ fn row_text(title: &str, desc: &str, control: impl IntoElement, cx: &App) -> Div
     if !matches_settings_search(&[title, desc]) {
         return div();
     }
+    let idx = CARD_ROW_INDEX.with(|n| {
+        let v = n.get();
+        n.set(v + 1);
+        v
+    });
     div()
         .flex()
         .items_center()
@@ -293,8 +335,7 @@ fn row_text(title: &str, desc: &str, control: impl IntoElement, cx: &App) -> Div
         .gap_y_2()
         .min_w_0()
         .py_3()
-        .border_b_1()
-        .border_color(p.border)
+        .when(idx > 0, |d| d.border_t_1().border_color(p.border))
         .child(
             div()
                 .flex()
@@ -319,13 +360,17 @@ fn stacked_row(title: &str, desc: &str, control: impl IntoElement, cx: &App) -> 
     if !matches_settings_search(&[title, desc]) {
         return div();
     }
+    let idx = CARD_ROW_INDEX.with(|n| {
+        let v = n.get();
+        n.set(v + 1);
+        v
+    });
     div()
         .flex()
         .flex_col()
         .gap_2()
         .py_3()
-        .border_b_1()
-        .border_color(p.border)
+        .when(idx > 0, |d| d.border_t_1().border_color(p.border))
         .child(
             div()
                 .flex()
@@ -542,81 +587,44 @@ impl SettingsPage {
         self.select(id, label, 280., items, set, cx)
     }
 
-    fn premium(&self, cx: &mut Context<Self>) -> Div {
-        let s = store::settings_snapshot();
-        let p = pal(cx);
-        let note = QUERY.with(|q| q.borrow().is_empty()).then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .mb_1()
-                .px_4()
-                .py_3()
-                .rounded_lg()
-                .bg(p.accent.opacity(0.12))
-                .child(icon("sparkles").size_5().text_color(p.accent))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.text)
-                        .child(t("These are built into Rova, so they work without YouTube Premium and without signing in.")),
-                )
-        });
-        card(cx)
-            .children(note)
-            .child(row("Background play", "Keep playing when the window is minimized (off: pause, resume on restore)", switch("bgp", s.background_play, |s, v| s.background_play = v, cx), cx))
-            .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
-            .child(row("Enhanced bitrate", "Picks the highest-bitrate stream YouTube offers for the chosen quality", switch("ebr", s.enhanced_bitrate, |s, v| s.enhanced_bitrate = v, cx), cx))
-            .child(row("Ambient light (Ambilight)", "Real-time blurred glow of the video's colors around the player", switch("amb", s.ambilight, |s, v| s.ambilight = v, cx), cx))
-            .child(row("Force original audio", "Play the original language instead of auto-dubbed tracks", switch("orig", s.original_audio, |s, v| s.original_audio = v, cx), cx))
-    }
-
-    fn tweaks(&self, cx: &mut Context<Self>) -> Div {
+    fn appearance(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
         card(cx)
-            .child(row("Shorts: play next automatically", "Move to the next Short when one ends", switch("sha", s.shorts_autoadvance, |s, v| s.shorts_autoadvance = v, cx), cx))
+            .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
+            .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
+            .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
+            .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
+            .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
+            .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
+            .child(row("Up next thumbnail size", "", self.choice("up-next-thumbnail-size", store::UP_NEXT_THUMBNAIL_SIZES, s.up_next_thumbnail_width, |s, v| s.up_next_thumbnail_width = v, cx), cx))
             .child(row(
-                "Preload upcoming Shorts",
-                "Buffer the start of this many videos ahead of playback",
-                self.choice(
-                    "shorts-preload",
-                    &[(0, "Off"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
-                    s.shorts_preload.min(crate::player::shorts_preload::MAX_AHEAD),
-                    |s, v| s.shorts_preload = v,
-                    cx,
-                ),
+                "Render Blur",
+                "",
+                switch("sidebar-blur", s.sidebar_blur, |s, v| s.sidebar_blur = v, cx),
                 cx,
             ))
-            .child(row("Open Shorts in the regular player", "", switch("shp", s.shorts_in_player, |s, v| s.shorts_in_player = v, cx), cx))
             .child(row(
-                "YouTube-style Shorts layout",
-                "Place channel info outside the video (like YouTube) with customizable controls",
-                switch("shyt", s.shorts_yt_layout, |s, v| s.shorts_yt_layout = v, cx),
+                "Always show scrollbars",
+                "Otherwise they appear when the pointer is over a page. Drag one, or click its track, to scroll",
+                switch("sbar", s.always_scrollbars, |s, v| s.always_scrollbars = v, cx),
                 cx,
             ))
-            .when(s.shorts_yt_layout, |d| {
-                d.child(row(
-                    "Edge navigation buttons",
-                    "Place the up/down Short buttons on the far right edge",
-                    switch("shen", s.shorts_edge_nav, |s, v| s.shorts_edge_nav = v, cx),
-                    cx,
-                ))
-                .child(row("Show Subscribe button", "", switch("shsub", s.shorts_show_subscribe, |s, v| s.shorts_show_subscribe = v, cx), cx))
-                .child(row("Show Dislike button", "", switch("shdis", s.shorts_show_dislike, |s, v| s.shorts_show_dislike = v, cx), cx))
-            })
-            .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
-            .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
-            .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
             .child(row(
-                "Controls shade",
-                "Gradient behind the player controls",
-                self.choice("shade", &[("light".to_string(), "Subtle"), ("default".to_string(), "Default"), ("strong".to_string(), "Strong")], s.controls_shade.clone(), |s, v| s.controls_shade = v, cx),
+                "Always show tab bar",
+                "Keep the tab bar visible even when only one tab is open",
+                switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
                 cx,
             ))
+            .child(row("Start page", "", self.choice("start", &[("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
+            .when(cfg!(windows), |card| card.child(row(
+                "Minimize to tray",
+                "Keep Rova open in the Windows notification area when you minimize or close it",
+                switch("minimize-to-tray", s.minimize_to_tray, |s, v| s.minimize_to_tray = v, cx),
+                cx,
+            )))
     }
 
-    fn general(&self, cx: &mut Context<Self>) -> Div {
+    fn account_and_language(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
         let incognito = crate::incognito::active();
         let account = crate::api::auth::stored_account().filter(|_| crate::api::auth::has_stored_account());
@@ -630,174 +638,193 @@ impl SettingsPage {
         };
         let account_desc = if incognito {
             match account {
-                Some(a) => tf!("{0} · Paused while Incognito is on", a.name),
+                Some(a) => tf!("{0} · Paused while Incognito is on", a.email.unwrap_or(a.name)),
                 None => t("Paused while Incognito is on").into(),
             }
         } else {
-            account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into())
+            account
+                .map(|a| a.email.unwrap_or(a.name))
+                .unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into())
         };
-        card(cx)
-            .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
-            .child({
-                let (desc, ctl) = if incognito {
-                    let desc = match crate::api::web::stored_account_name().filter(|_| crate::api::web::has_stored_session()) {
-                        Some(name) => tf!("{0} · Paused while Incognito is on", name),
-                        None => t("Paused while Incognito is on").into(),
-                    };
-                    (
-                        desc,
-                        pill("web-incognito-off", Some("incognito"), "Turn off Incognito", cx)
-                            .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)),
-                    )
-                } else {
-                    match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
-                        Some(name) => (
-                            tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
-                            pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
-                        ),
-                        None if crate::api::auth::signed_in() => (
-                            "Your YouTube sign-in already does this: videos you watch here show in your YouTube history and resume on your phone. A browser session is a fallback for when that stops working".to_string(),
-                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                        ),
-                        None => (
-                            "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for".to_string(),
-                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                        ),
-                    }
-                };
-                row("YouTube watch history", &desc, ctl, cx)
-            })
-            .child(row(
-                "App language",
-                "",
-                self.app_language(s.app_language, cx),
-                cx,
-            ))
-            .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
-            .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
-            .child(row("Start page", "", self.choice("start", &[("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
-            .child(row(
-                "Cast over LAN",
-                crate::lan_cast::url(cx).unwrap_or("Send a YouTube link from your phone"),
-                if let Some(url) = crate::lan_cast::url(cx).map(str::to_owned) {
-                    div().flex().gap_2()
-                        .child(pill("cast-copy", Some("copy"), "Copy link", cx).on_click(move |_, _, cx| copy_to_clipboard(url.clone(), cx)))
-                        .child(pill("cast-stop", None, "Stop", cx).on_click(|_, _, cx| crate::lan_cast::stop(cx)))
-                } else {
-                    div().child(pill("cast-start", Some("play"), "Start", cx).on_click(|event, window, cx| {
-                        let launch = |address, window: &mut Window, cx: &mut App| {
-                            if crate::lan_cast::start(address, window.window_handle(), cx).is_err() {
-                                toast(cx, t("Couldn't connect to the local network"));
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .children(sub_group("Account", cx, |cx| {
+                card(cx)
+                    .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
+                    .child({
+                        let (desc, ctl) = if incognito {
+                            let desc = match crate::api::web::stored_account_name().filter(|_| crate::api::web::has_stored_session()) {
+                                Some(name) => tf!("{0} · Paused while Incognito is on", name),
+                                None => t("Paused while Incognito is on").into(),
+                            };
+                            (
+                                desc,
+                                pill("web-incognito-off", Some("incognito"), "Turn off Incognito", cx)
+                                    .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)),
+                            )
+                        } else {
+                            match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
+                                Some(name) => (
+                                    tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
+                                    pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
+                                ),
+                                None if crate::api::auth::signed_in() => (
+                                    "Your YouTube sign-in already does this: videos you watch here show in your YouTube history and resume on your phone. A browser session is a fallback for when that stops working".to_string(),
+                                    pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                                ),
+                                None => (
+                                    "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for".to_string(),
+                                    pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                                ),
                             }
                         };
-                        let addresses = crate::lan_cast::addresses().unwrap_or_default();
-                        match addresses.as_slice() {
-                            [] => toast(cx, t("Couldn't connect to the local network")),
-                            [address] => launch(*address, window, cx),
-                            _ => {
-                                let choices = addresses.into_iter().map(|address| {
-                                    crate::ui::app::MenuItem::new("network", address.to_string(), move |window, cx| launch(address, window, cx))
-                                }).collect();
-                                crate::ui::app::open_menu(event.position(), choices, window, cx);
-                            }
-                        }
-                    }))
-                },
-                cx,
-            ))
-            .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
-            .child(row(
-                "Always show scrollbars",
-                "Otherwise they appear when the pointer is over a page. Drag one, or click its track, to scroll",
-                switch("sbar", s.always_scrollbars, |s, v| s.always_scrollbars = v, cx),
-                cx,
-            ))
-            .child(row(
-                "Always show tab bar",
-                "Keep the tab bar visible even when only one tab is open",
-                switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
-                cx,
-            ))
-            .child(row(
-                "Sidebar blur",
-                "Translucent blurred sidebar background (70% opacity when on, 100% opaque when off)",
-                switch("sidebar-blur", s.sidebar_blur, |s, v| s.sidebar_blur = v, cx),
-                cx,
-            ))
-            .when(cfg!(windows), |card| card.child(row(
-                "Minimize to tray",
-                "Keep Rova open in the Windows notification area when you minimize or close it",
-                switch("minimize-to-tray", s.minimize_to_tray, |s, v| s.minimize_to_tray = v, cx),
-                cx,
-            )))
-            .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
-            .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
-            .child(row("Up next thumbnail size", "", self.choice("up-next-thumbnail-size", store::UP_NEXT_THUMBNAIL_SIZES, s.up_next_thumbnail_width, |s, v| s.up_next_thumbnail_width = v, cx), cx))
-            .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
-            .child(row("Play videos on hover", "Muted preview when the pointer rests on a thumbnail", switch("hovp", s.hover_preview, |s, v| s.hover_preview = v, cx), cx))
-            .child(row("Region", "Trending, Explore and search results", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
-            .child(row("YouTube language", "Titles, dates and YouTube's text", self.dropdown("dd-lang", crate::locale::LANGUAGES, s.language.clone(), |s, v| s.language = v, cx), cx))
+                        row("YouTube watch history", &desc, ctl, cx)
+                    })
+                    .child(row(
+                        "Cast over LAN",
+                        crate::lan_cast::url(cx).unwrap_or("Send a YouTube link from your phone"),
+                        if let Some(url) = crate::lan_cast::url(cx).map(str::to_owned) {
+                            div().flex().gap_2()
+                                .child(pill("cast-copy", Some("copy"), "Copy link", cx).on_click(move |_, _, cx| copy_to_clipboard(url.clone(), cx)))
+                                .child(pill("cast-stop", None, "Stop", cx).on_click(|_, _, cx| crate::lan_cast::stop(cx)))
+                        } else {
+                            div().child(pill("cast-start", Some("play"), "Start", cx).on_click(|event, window, cx| {
+                                let launch = |address, window: &mut Window, cx: &mut App| {
+                                    if crate::lan_cast::start(address, window.window_handle(), cx).is_err() {
+                                        toast(cx, t("Couldn't connect to the local network"));
+                                    }
+                                };
+                                let addresses = crate::lan_cast::addresses().unwrap_or_default();
+                                match addresses.as_slice() {
+                                    [] => toast(cx, t("Couldn't connect to the local network")),
+                                    [address] => launch(*address, window, cx),
+                                    _ => {
+                                        let choices = addresses.into_iter().map(|address| {
+                                            crate::ui::app::MenuItem::new("network", address.to_string(), move |window, cx| launch(address, window, cx))
+                                        }).collect();
+                                        crate::ui::app::open_menu(event.position(), choices, window, cx);
+                                    }
+                                }
+                            }))
+                        },
+                        cx,
+                    ))
+            }))
+            .children(sub_group("Language & region", cx, |cx| {
+                card(cx)
+                    .child(row("App language", "", self.app_language(s.app_language, cx), cx))
+                    .child(row("YouTube language", "Titles, dates and YouTube's text", self.dropdown("dd-lang", crate::locale::LANGUAGES, s.language.clone(), |s, v| s.language = v, cx), cx))
+                    .child(row("Region", "Trending, Explore and search results", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
+                    .child(row("Force original audio", "Play the original language instead of auto-dubbed tracks", switch("orig", s.original_audio, |s, v| s.original_audio = v, cx), cx))
+            }))
+            .children(sub_group("About", cx, |cx| {
+                let mpv = crate::player::mpv::available();
+                card(cx)
+                    .child(row("Rova", "Version 1.4", div(), cx))
+                    .child(row("Made by", "h_nguynn0", div(), cx))
+                    .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
+                    .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
+            }))
     }
 
-    fn player(&self, cx: &mut Context<Self>) -> Div {
+    fn playback(&self, cx: &mut Context<Self>) -> Div {
+        let s = store::settings_snapshot();
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .children(sub_group("Video & quality", cx, |cx| {
+                card(cx)
+                    .child(row(
+                        "Default quality",
+                        "Maximum resolution to start videos at",
+                        self.choice("q", &[(2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
+                        cx,
+                    ))
+                    .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
+                    .child(row(
+                        "Preferred codec",
+                        "Up to 1080p (2K+ uses VP9, no AV1)",
+                        self.choice(
+                            "codec",
+                            &[("av1".to_string(), "AV1"), ("vp9".to_string(), "VP9"), ("h264".to_string(), "H.264")],
+                            s.codec_pref.clone(),
+                            |s, v| {
+                                s.codec_pref = v;
+                                s.codec_pref_custom = true;
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ))
+                    .child(row("Enhanced bitrate", "Picks the highest-bitrate stream YouTube offers for the chosen quality", switch("ebr", s.enhanced_bitrate, |s, v| s.enhanced_bitrate = v, cx), cx))
+                    .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
+                    .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
+            }))
+            .children(sub_group("Player appearance", cx, |cx| {
+                card(cx)
+                    .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
+                    .child(row(
+                        "Full-height theater mode",
+                        "Fit the video in the space below the top bar and tabs.",
+                        switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
+                        cx,
+                    ))
+                    .child(row("Borderless video", "Remove the rounded frame and border around the video (does not apply to Picture-in-Picture)", switch("video-borderless", s.video_borderless, |s, v| s.video_borderless = v, cx), cx))
+                    .child(row("Ambient light (Ambilight)", "Real-time blurred glow of the video's colors around the player", switch("amb", s.ambilight, |s, v| s.ambilight = v, cx), cx))
+                    .child(row("Show video title in player", "Display the title in the upper-left corner of the player", switch("spt", s.show_player_title, |s, v| s.show_player_title = v, cx), cx))
+                    .child(row(
+                        "Controls shade",
+                        "Gradient behind the player controls",
+                        self.choice("shade", &[("light".to_string(), "Subtle"), ("default".to_string(), "Default"), ("strong".to_string(), "Strong")], s.controls_shade.clone(), |s, v| s.controls_shade = v, cx),
+                        cx,
+                    ))
+                    .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
+                    .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
+            }))
+            .children(sub_group("Behavior & controls", cx, |cx| {
+                card(cx)
+                    .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
+                    .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
+                    .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
+                    .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
+                    .child(row(
+                        "Continue playing prompt",
+                        "Pause playback after playing for a long time with no interaction",
+                        switch("continue-playing", s.continue_watching_prompt, |s, v| s.continue_watching_prompt = v, cx),
+                        cx,
+                    ))
+                    .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
+                    .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
+                    .child(row("Play videos on hover", "Muted preview when the pointer rests on a thumbnail", switch("hovp", s.hover_preview, |s, v| s.hover_preview = v, cx), cx))
+            }))
+            .children(sub_group("Audio & external", cx, |cx| {
+                card(cx)
+                    .child(row("Background play", "Keep playing when the window is minimized (off: pause, resume on restore)", switch("bgp", s.background_play, |s, v| s.background_play = v, cx), cx))
+                    .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
+                    .child(row(
+                        "Normalize volume",
+                        "Turn loud videos down to YouTube's level. Works with the equalizer",
+                        switch("norm-vol", s.normalize_volume, |s, v| s.normalize_volume = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "External player",
+                        &match crate::downloads::detect_player() {
+                            Some((name, _)) => tf!("Leave empty to use {0}, which is installed. Or enter the path to another player", name),
+                            None => "Leave empty to use VLC or mpv when installed, or your default player. Or enter the path to another player".to_string(),
+                        },
+                        text_field(&self.input("external"), 320., cx),
+                        cx,
+                    ))
+            }))
+    }
+
+    fn captions(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
         card(cx)
-            .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
-            .child(row(
-                "Full-height theater mode",
-                "Fit the video in the space below the top bar and tabs.",
-                switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
-                cx,
-            ))
-            .child(row("Show video title in player", "Display the title in the upper-left corner of the player", switch("spt", s.show_player_title, |s, v| s.show_player_title = v, cx), cx))
-            .child(row("Borderless video", "Remove the rounded frame and border around the video (does not apply to Picture-in-Picture)", switch("video-borderless", s.video_borderless, |s, v| s.video_borderless = v, cx), cx))
-            .child(row(
-                "Default quality",
-                "Maximum resolution to start videos at",
-                self.choice("q", &[(2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
-                cx,
-            ))
-            .child(row(
-                "Preferred codec",
-                "Up to 1080p (2K+ uses VP9, no AV1)",
-                self.choice(
-                    "codec",
-                    &[("av1".to_string(), "AV1"), ("vp9".to_string(), "VP9"), ("h264".to_string(), "H.264")],
-                    s.codec_pref.clone(),
-                    |s, v| {
-                        s.codec_pref = v;
-                        s.codec_pref_custom = true;
-                    },
-                    cx,
-                ),
-                cx,
-            ))
-            .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
-            .child(row("Remember speed across videos", "", switch("rspeed", s.remember_speed, |s, v| s.remember_speed = v, cx), cx))
-            .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
-            .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
-            .child(row(
-                "Continue playing prompt",
-                "Pause playback after playing for a long time with no interaction",
-                switch("continue-playing", s.continue_watching_prompt, |s, v| s.continue_watching_prompt = v, cx),
-                cx,
-            ))
-            .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
-            .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
-            .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
-            .child(row(
-                "Normalize volume",
-                "Turn loud videos down to YouTube's level. Works with the equalizer",
-                switch("norm-vol", s.normalize_volume, |s, v| s.normalize_volume = v, cx),
-                cx,
-            ))
-            .child(row(
-                "Show only YouTube playlists when saving",
-                "Hide local playlists in the Save to playlist menu when signed in",
-                switch("yt-pl-only", s.only_youtube_playlists_in_save, |s, v| s.only_youtube_playlists_in_save = v, cx),
-                cx,
-            ))
-            .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
             .child(row("Caption size", "", self.choice("capsize", CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v, cx), cx))
@@ -829,19 +856,42 @@ impl SettingsPage {
                 ))
             })
             .child(row("Preview", "", caption_preview(&s), cx))
-            .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))
-            .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
-            .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
+    }
+
+    fn shorts(&self, cx: &mut Context<Self>) -> Div {
+        let s = store::settings_snapshot();
+        card(cx)
+            .child(row("Disable Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
+            .child(row("Shorts: play next automatically", "Move to the next Short when one ends", switch("sha", s.shorts_autoadvance, |s, v| s.shorts_autoadvance = v, cx), cx))
             .child(row(
-                "External player",
-                &match crate::downloads::detect_player() {
-                    Some((name, _)) => tf!("Leave empty to use {0}, which is installed. Or enter the path to another player", name),
-                    None => "Leave empty to use VLC or mpv when installed, or your default player. Or enter the path to another player".to_string(),
-                },
-                text_field(&self.input("external"), 320., cx),
+                "Preload upcoming Shorts",
+                "Buffer the start of this many videos ahead of playback",
+                self.choice(
+                    "shorts-preload",
+                    &[(0, "Off"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
+                    s.shorts_preload.min(crate::player::shorts_preload::MAX_AHEAD),
+                    |s, v| s.shorts_preload = v,
+                    cx,
+                ),
                 cx,
             ))
-
+            .child(row("Open Shorts in the regular player", "", switch("shp", s.shorts_in_player, |s, v| s.shorts_in_player = v, cx), cx))
+            .child(row(
+                "YouTube-style Shorts layout",
+                "Place channel info outside the video (like YouTube) with customizable controls",
+                switch("shyt", s.shorts_yt_layout, |s, v| s.shorts_yt_layout = v, cx),
+                cx,
+            ))
+            .when(s.shorts_yt_layout, |d| {
+                d.child(row(
+                    "Edge navigation buttons",
+                    "Place the up/down Short buttons on the far right edge",
+                    switch("shen", s.shorts_edge_nav, |s, v| s.shorts_edge_nav = v, cx),
+                    cx,
+                ))
+                .child(row("Show Subscribe button", "", switch("shsub", s.shorts_show_subscribe, |s, v| s.shorts_show_subscribe = v, cx), cx))
+                .child(row("Show Dislike button", "", switch("shdis", s.shorts_show_dislike, |s, v| s.shorts_show_dislike = v, cx), cx))
+            })
     }
 
     fn sponsorblock(&self, cx: &mut Context<Self>) -> Div {
@@ -1065,7 +1115,6 @@ impl SettingsPage {
             .gap_6()
             .child(
                 card(cx)
-                    .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
                     .child(row("Hide members-only videos", "", switch("hmo", s.hide_members_only, |s, v| s.hide_members_only = v, cx), cx))
@@ -1124,34 +1173,44 @@ impl SettingsPage {
             )
     }
 
-    fn subscriptions(&self, cx: &mut Context<Self>) -> Div {
+    fn subscriptions_and_privacy(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
-        card(cx)
-            .child(row(
-                "Feed source",
-                "",
-                self.choice("fs", &[("full".to_string(), "Full"), ("rss".to_string(), "RSS")], s.feed_source.clone(), |s, v| s.feed_source = v, cx),
-                cx,
-            ))
-            .child(row("Include Shorts in feed", "Extra request per channel", switch("fis", s.feed_include_shorts, |s, v| s.feed_include_shorts = v, cx), cx))
-            .child(row("Include live streams in feed", "", switch("fil", s.feed_include_live, |s, v| s.feed_include_live = v, cx), cx))
-            .child(row("Group videos by day", "", switch("fgd", s.feed_group_by_day, |s, v| s.feed_group_by_day = v, cx), cx))
-    }
-
-    fn privacy(&self, cx: &mut Context<Self>) -> Div {
-        let s = store::settings_snapshot();
-        card(cx)
-            .child(row("Save watch history", "Kept on this computer, and in your YouTube history when connected in General", switch("he2", s.history_enabled, |s, v| s.history_enabled = v, cx), cx))
-            .child(row("Save search history", "", switch("se", s.search_history_enabled, |s, v| s.search_history_enabled = v, cx), cx))
-            .child(row("Clear search history", "", pill("csh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
-                store::search_history_clear();
-                toast(cx, t("Search history cleared"));
-            }), cx))
-            .child(row("Clear watch history", "", pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
-                store::history_clear();
-                cx.default_global::<crate::ui::cards::Watched>().0.clear();
-                toast(cx, t("Watch history cleared"));
-            }), cx))
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .children(sub_group("Subscriptions feed", cx, |cx| {
+                card(cx)
+                    .child(row(
+                        "Feed source",
+                        "",
+                        self.choice("fs", &[("full".to_string(), "Full"), ("rss".to_string(), "RSS")], s.feed_source.clone(), |s, v| s.feed_source = v, cx),
+                        cx,
+                    ))
+                    .child(row("Include Shorts in feed", "Extra request per channel", switch("fis", s.feed_include_shorts, |s, v| s.feed_include_shorts = v, cx), cx))
+                    .child(row("Include live streams in feed", "", switch("fil", s.feed_include_live, |s, v| s.feed_include_live = v, cx), cx))
+                    .child(row("Group videos by day", "", switch("fgd", s.feed_group_by_day, |s, v| s.feed_group_by_day = v, cx), cx))
+            }))
+            .children(sub_group("Privacy & history", cx, |cx| {
+                card(cx)
+                    .child(row("Save watch history", "Kept on this computer, and in your YouTube history when connected above", switch("he2", s.history_enabled, |s, v| s.history_enabled = v, cx), cx))
+                    .child(row("Save search history", "", switch("se", s.search_history_enabled, |s, v| s.search_history_enabled = v, cx), cx))
+                    .child(row("Clear search history", "", pill("csh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
+                        store::search_history_clear();
+                        toast(cx, t("Search history cleared"));
+                    }), cx))
+                    .child(row("Clear watch history", "", pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
+                        store::history_clear();
+                        cx.default_global::<crate::ui::cards::Watched>().0.clear();
+                        toast(cx, t("Watch history cleared"));
+                    }), cx))
+                    .child(row(
+                        "Show only YouTube playlists when saving",
+                        "Hide local playlists in the Save to playlist menu when signed in",
+                        switch("yt-pl-only", s.only_youtube_playlists_in_save, |s, v| s.only_youtube_playlists_in_save = v, cx),
+                        cx,
+                    ))
+            }))
     }
 
     fn network(&self, cx: &mut Context<Self>) -> Div {
@@ -1178,46 +1237,8 @@ impl SettingsPage {
                 ),
                 cx,
             ))
-            .when(cfg!(target_os = "linux"), |d| {
-                d.child(row(
-                    "Display server",
-                    "On Wayland desktops, X11 runs through XWayland. Choose X11 if the window doesn't appear. Takes effect after restart",
-                    self.choice(
-                        "display",
-                        &[("auto".to_string(), "Auto"), ("wayland".to_string(), "Wayland"), ("x11".to_string(), "X11")],
-                        s.display_server.clone(),
-                        |s, v| s.display_server = v,
-                        cx,
-                    ),
-                    cx,
-                ))
-            })
-            .child(row(
-                "yt-dlp path",
-                &match &self.ytdlp_version {
-                    Some(v) => tf!("Detected yt-dlp {0}", v),
-                    None => "yt-dlp not found — install it for downloads in all qualities and the fallback extractor".into(),
-                },
-                text_field(&self.input("ytdlp"), 320., cx),
-                cx,
-            ))
             .child(row("Use IPv4 only", "Force IPv4 for new requests. Turn this off if YouTube flags your IPv4 connection.", switch("ipv4", s.ipv4_only, |s, v| s.ipv4_only = v, cx), cx))
             .child(row("Proxy", "Restart required", text_field(&self.input("proxy"), 320., cx), cx))
-            .child(row("Update yt-dlp", "", pill("ytu", Some("refresh-cw"), "Update", cx).on_click(|_, _, cx| {
-                cx.spawn(async move |cx| {
-                    let out = blocking(|| {
-                        crate::api::streams::ytdlp_path().map(|p| {
-                            let mut c = std::process::Command::new(p);
-                            c.arg("-U");
-                            crate::api::streams::hide_window(&mut c);
-                            c.output().map(|o| String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").to_string()).unwrap_or_else(|e| e.to_string())
-                        })
-                    })
-                    .await;
-                    let _ = cx.update(|cx| toast(cx, out.unwrap_or_else(|| "yt-dlp not found".into())));
-                })
-                .detach();
-            }), cx))
     }
 
     fn downloads(&self, cx: &mut Context<Self>) -> Div {
@@ -1232,6 +1253,15 @@ impl SettingsPage {
                 cx,
             ))
             .child(row(
+                "yt-dlp path",
+                &match &self.ytdlp_version {
+                    Some(v) => tf!("Detected yt-dlp {0}", v),
+                    None => "yt-dlp not found — install it for downloads in all qualities and the fallback extractor".into(),
+                },
+                text_field(&self.input("ytdlp"), 320., cx),
+                cx,
+            ))
+            .child(row(
                 "yt-dlp",
                 &match &self.ytdlp_version {
                     Some(v) => tf!("Installed ({0}). Downloads in every quality, with SponsorBlock chapters", v),
@@ -1240,7 +1270,23 @@ impl SettingsPage {
                 if let Some(f) = crate::downloads::ytdlp_fetch() {
                     fetch_progress("ytdlp-prog", f, cx)
                 } else if self.ytdlp_version.is_some() {
-                    div().into_any_element()
+                    pill("ytu", Some("refresh-cw"), "Update", cx)
+                        .on_click(|_, _, cx| {
+                            cx.spawn(async move |cx| {
+                                let out = blocking(|| {
+                                    crate::api::streams::ytdlp_path().map(|p| {
+                                        let mut c = std::process::Command::new(p);
+                                        c.arg("-U");
+                                        crate::api::streams::hide_window(&mut c);
+                                        c.output().map(|o| String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").to_string()).unwrap_or_else(|e| e.to_string())
+                                    })
+                                })
+                                .await;
+                                let _ = cx.update(|cx| toast(cx, out.unwrap_or_else(|| "yt-dlp not found".into())));
+                            })
+                            .detach();
+                        })
+                        .into_any_element()
                 } else {
                     pill("get-ytdlp", Some("download"), &tf!("Get yt-dlp ({0})", crate::downloads::YTDLP_SIZE), cx)
                         .on_click(|_, _, cx| crate::downloads::fetch_ytdlp(cx))
@@ -1268,7 +1314,7 @@ impl SettingsPage {
             ))
     }
 
-    fn data(&self, cx: &mut Context<Self>) -> Div {
+    fn data_and_about(&self, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
         let n_subs = store::subscriptions().len();
         let n_hist = store::progress_map().len();
@@ -1276,8 +1322,8 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
-            .child(div().text_sm().text_color(p.text2).child(tf!("{0} subscriptions, {1} history entries, {2} playlists, stored in {3}", n_subs, n_hist, n_pl, store::data_dir().display())))
+            .gap_4()
+            .child(div().text_sm().text_color(p.text2).px_2().child(tf!("{0} subscriptions, {1} history entries, {2} playlists, stored in {3}", n_subs, n_hist, n_pl, store::data_dir().display())))
             .child(
                 card(cx)
                     .child(row(
@@ -1309,15 +1355,6 @@ impl SettingsPage {
                     .child(row("Export subscriptions (YouTube CSV)", "", export_button("exp-csv", "subscriptions.csv", ExportKind::Subs, cx), cx))
                     .child(row("Export subscriptions (OPML)", "For RSS readers", export_button("exp-opml", "subscriptions.opml", ExportKind::Subs, cx), cx)),
             )
-    }
-
-    fn about(&self, cx: &mut Context<Self>) -> Div {
-        let mpv = crate::player::mpv::available();
-        card(cx)
-            .child(row("Rova", "Version 1.3", div(), cx))
-            .child(row("Made by", "h_nguynn0", div(), cx))
-            .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
-            .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
     }
 }
 
@@ -1380,9 +1417,10 @@ impl Render for SettingsPage {
                 .child(icon("search").size_4().text_color(p.text2))
                 .child(div().flex_1().child(Input::new(&self.search).appearance(false).cleanable(true))),
         );
-        for (sec, name, ic) in SECTIONS {
-            let active = *sec == self.section;
-            let sec = *sec;
+        for (grp, name, ic) in GROUPS {
+            let active = query.is_empty() && *grp == self.group;
+            let grp = *grp;
+            let ic_name = if active { format!("{ic}-fill") } else { (*ic).to_string() };
             nav = nav.child(
                 div()
                     .id(SharedString::from(format!("sec-{name}")))
@@ -1397,73 +1435,81 @@ impl Render for SettingsPage {
                     .text_color(p.text)
                     .when(active, |d| d.bg(p.chip).font_weight(FontWeight::SEMIBOLD))
                     .hover(move |s| s.bg(p.hover))
-                    .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
+                    .child(icon(&ic_name).size_5().text_color(if active { p.accent } else { p.text }))
                     .child(t(name).to_string())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.section = sec;
+                        this.group = grp;
+                        this.scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     })),
             );
         }
-        let render_section = |this: &Self, sec: Section, cx: &mut Context<Self>| match sec {
-            Section::General => this.general(cx),
-            Section::Player => this.player(cx),
-            Section::Premium => this.premium(cx),
-            Section::Tweaks => this.tweaks(cx),
-            Section::SponsorBlock => this.sponsorblock(cx),
-            Section::Content => this.content(cx),
-            Section::Subscriptions => this.subscriptions(cx),
-            Section::Privacy => this.privacy(cx),
-            Section::Network => this.network(cx),
-            Section::Downloads => this.downloads(cx),
-            Section::Data => this.data(cx),
-            Section::About => this.about(cx),
+        let render_group = |this: &Self, group: Group, cx: &mut Context<Self>| match group {
+            Group::Appearance => this.appearance(cx),
+            Group::General => this.account_and_language(cx),
+            Group::Playback => this.playback(cx),
+            Group::Captions => this.captions(cx),
+            Group::Shorts => this.shorts(cx),
+            Group::SponsorBlock => this.sponsorblock(cx),
+            Group::Content => this.content(cx),
+            Group::SubscriptionsPrivacy => this.subscriptions_and_privacy(cx),
+            Group::Downloads => this.downloads(cx),
+            Group::Network => this.network(cx),
+            Group::Data => this.data_and_about(cx),
         };
         if !query.is_empty() {
-            // search: matching rows from every section
-            let mut all = div().flex().flex_col().gap_4();
+            let mut all = div().flex().flex_col().gap_5();
             let mut any = false;
-            for (sec, name, _) in SECTIONS {
-                // only the sections with a matching row (an empty card read as a broken page)
+            for (grp, name, _) in GROUPS {
                 HITS.with(|h| h.set(0));
-                let section = render_section(self, *sec, cx);
+                let body = render_group(self, *grp, cx);
                 if HITS.with(|h| h.get()) > 0 {
                     any = true;
-                    all = all.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text2).child(t(name).to_uppercase())).child(section);
+                    all = all.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pb_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text2)
+                                    .child(t(name).to_uppercase()),
+                            )
+                            .child(body),
+                    );
                 }
             }
             if !any {
-                all = all.child(div().text_sm().text_color(p.text2).child(t("No settings match your search")));
+                all = all.child(div().text_sm().text_color(p.text2).px_2().child(t("No settings match your search")));
             }
             QUERY.with(|q| q.borrow_mut().clear());
             return page_scroll("settings-scroll", &self.scroll).child(
                 div().flex().justify_center().gap_8().px_6().pt_6().pb_24().child(nav).child(
-                    div().flex().flex_col().gap_4().flex_1().max_w(px(860.)).min_w_0().child(section_title(tf!("Results for “{0}”", query), cx).text_2xl()).child(all),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .flex_1()
+                        .max_w(px(860.))
+                        .min_w_0()
+                        .child(section_title(tf!("Results for “{0}”", query), cx).text_2xl())
+                        .child(all),
                 ),
             );
         }
-        let content = match self.section {
-            Section::General => self.general(cx),
-            Section::Player => self.player(cx),
-            Section::Premium => self.premium(cx),
-            Section::Tweaks => self.tweaks(cx),
-            Section::SponsorBlock => self.sponsorblock(cx),
-            Section::Content => self.content(cx),
-            Section::Subscriptions => self.subscriptions(cx),
-            Section::Privacy => self.privacy(cx),
-            Section::Network => self.network(cx),
-            Section::Downloads => self.downloads(cx),
-            Section::Data => self.data(cx),
-            Section::About => self.about(cx),
-        };
-        let title = SECTIONS.iter().find(|s| s.0 == self.section).map(|s| t(s.1)).unwrap_or("");
+        let content = render_group(self, self.group, cx);
+        let title = GROUPS.iter().find(|s| s.0 == self.group).map(|s| t(s.1)).unwrap_or("");
         page_scroll("settings-scroll", &self.scroll).child(
             div().flex().justify_center().gap_8().px_6().pt_6().pb_24().child(nav).child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .flex_1().max_w(px(860.))
+                    .flex_1()
+                    .max_w(px(860.))
                     .min_w_0()
                     .child(section_title(title, cx).text_2xl())
                     .child(content),

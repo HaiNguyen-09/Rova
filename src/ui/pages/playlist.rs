@@ -503,7 +503,7 @@ impl Render for PlaylistPage {
             .when_some(self.description.clone().filter(|d| !d.is_empty()), |d, desc| d.child(div().text_xs().text_color(p.text2).child(desc)));
 
         let list: AnyElement = match &self.videos {
-            Load::Loading => spinner(cx).into_any_element(),
+            Load::Loading => skeleton_video_rows(cx.global::<crate::ui::app::UiState>().viewport.height - px(160.), px(160.), cx),
             Load::Error(e) => error_state(e, cx).into_any_element(),
             Load::Ready(v) if v.is_empty() => empty_state("list-video", "No videos in this playlist yet", "", cx).into_any_element(),
             Load::Ready(_) => {
@@ -600,7 +600,7 @@ impl Render for PlaylistPage {
                     col = col.child(row);
                 }
                 if self.loading_more {
-                    col = col.child(spinner(cx));
+                    col = col.child(skeleton_video_rows(px(240.), px(160.), cx));
                 }
                 col.into_any_element()
             }

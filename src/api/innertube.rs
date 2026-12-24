@@ -980,6 +980,45 @@ pub fn channel_avatar(channel_id: &str) -> Result<Option<String>> {
         }))
 }
 
+/// Fetches the exact `(channel_id, avatar_url)` for a video via WEB `next`.
+/// Used as a reliable fallback when TV home feed tiles omit both `channel_id` and avatar.
+pub fn video_channel_info(video_id: &str) -> Result<Option<(String, String)>> {
+    let r = call("next", json!({ "videoId": video_id }))?;
+    let Some(sec) = find(&r, "videoSecondaryInfoRenderer") else {
+        return Ok(None);
+    };
+    let Some(o) = sec.pointer("/owner/videoOwnerRenderer") else {
+        return Ok(None);
+    };
+    let mut channel_id = o
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| o.pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut avatar = o.get("thumbnail").and_then(small_thumb);
+    if channel_id.is_empty() || avatar.is_none() {
+        let mut list = Vec::new();
+        find_all(o, "listItemViewModel", &mut list);
+        if let Some(first) = list.first() {
+            if channel_id.is_empty() {
+                channel_id = find(first, "browseEndpoint")
+                    .and_then(|b| b.get("browseId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+        }
+        if avatar.is_none() {
+            avatar = o
+                .pointer("/avatarStack/avatarStackViewModel/avatars/0/avatarViewModel/image/sources/0/url")
+                .and_then(Value::as_str)
+                .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() });
+        }
+    }
+    Ok(avatar.map(|a| (channel_id, a)))
+}
+
 /// Finds a channel by its exact display name: (channel id, avatar).
 pub fn channel_by_name(name: &str) -> Result<Option<(String, Option<String>)>> {
     let page = search(name, &SearchFilter { kind: 2, ..Default::default() })?;

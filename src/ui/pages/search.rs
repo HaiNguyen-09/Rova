@@ -326,7 +326,14 @@ impl Render for SearchPage {
             .pt_4()
             .child(div().flex().justify_center().child(div().w(width).child(header).children(filters)));
         let body = match &self.items {
-            Load::Loading => spinner(cx).into_any_element(),
+            Load::Loading => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_6()
+                .pt_2()
+                .child(div().w(width).child(skeleton_video_rows(cx.global::<crate::ui::app::UiState>().viewport.height - px(160.), thumb_w, cx)))
+                .into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
             Load::Ready(items) => {
                 let items = items.clone();
@@ -355,7 +362,7 @@ impl Render for SearchPage {
                             ))
                             .into_any_element(),
                         SearchRow::Empty => empty_state("search-x", "No results found", t("Try different keywords or remove filters"), cx).into_any_element(),
-                        SearchRow::More if loading_more => spinner(cx).into_any_element(),
+                        SearchRow::More if loading_more => skeleton_video_rows(px(260.), thumb_w, cx),
                         SearchRow::More => {
                             let page = page.clone();
                             let label = if more_failed { "Retry" } else { "Show more" };

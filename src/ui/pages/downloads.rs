@@ -32,6 +32,7 @@ impl Render for DownloadsPage {
             let (status, color): (String, Hsla) = match &j.status {
                 JobStatus::Queued => (t("Queued").into(), p.text2),
                 JobStatus::Running => (if j.detail.is_empty() { t("Starting…").into() } else { j.detail.clone() }, p.text2),
+                JobStatus::Paused => (tf!("Paused · {0}%", format_args!("{:.0}", (j.progress * 100.0).clamp(0.0, 100.0))), p.text2),
                 JobStatus::Done(path) => {
                     if std::fs::metadata(path).is_ok() {
                         (tf!("Saved to {0}", path), rgb(0x2ba640).into())
@@ -49,6 +50,8 @@ impl Render for DownloadsPage {
                 None
             };
             let running = matches!(j.status, JobStatus::Running | JobStatus::Queued);
+            let paused = j.status == JobStatus::Paused;
+            let in_progress = running || paused;
             list = list.child(
                 div()
                     .flex()
@@ -86,11 +89,15 @@ impl Render for DownloadsPage {
                                     .child(j.video.title.clone()),
                             )
                             .child(selectable_text(SharedString::from(format!("dl-meta-{id}")), tf!("{0}, format {1}", j.video.channel_name, j.format)).text_xs().text_color(p.text2))
-                            .when(running, |d| {
+                            .when(in_progress, |d| {
                                 d.child(div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(div().h_full().rounded_full().w(relative(j.progress.clamp(0.0, 1.0))).bg(p.accent)))
                             })
                             .child(selectable_text(SharedString::from(format!("dl-status-{id}")), status).text_xs().text_color(color).truncate()),
                     )
+                    .when(paused, |d| {
+                        d.child(pill(SharedString::from(format!("dlres-{id}")), Some("play"), "Resume", cx).on_click(move |_, _, cx| crate::downloads::resume(id, cx)))
+                            .child(pill(SharedString::from(format!("dlc-{id}")), Some("x"), "Cancel", cx).on_click(move |_, _, cx| crate::downloads::cancel(id, cx)))
+                    })
                     .when(running, |d| d.child(pill(SharedString::from(format!("dlc-{id}")), Some("x"), "Cancel", cx).on_click(move |_, _, cx| crate::downloads::cancel(id, cx))))
                     .when_some(done_path, |d, path| {
                         let p2 = path.clone();
@@ -98,7 +105,7 @@ impl Render for DownloadsPage {
                             .child(icon_button(SharedString::from(format!("dlf-{id}")), "folder-open", cx).tooltip(crate::ui::app::sidebar_tooltip("Show in folder", None)).on_click(move |_, _, cx| crate::ui::app::reveal_in_folder(&p2, cx)))
                             .child(icon_button(SharedString::from(format!("dld-{id}")), "trash-2", cx).tooltip(crate::ui::app::sidebar_tooltip("Delete file", None)).on_click(move |_, _, cx| crate::downloads::delete_file(id, cx)))
                     })
-                    .when(!running, |d| d.child(icon_button(SharedString::from(format!("dlr-{id}")), "x", cx).tooltip(crate::ui::app::sidebar_tooltip("Remove from list", None)).on_click(move |_, _, cx| crate::downloads::remove(id, cx)))),
+                    .when(!in_progress, |d| d.child(icon_button(SharedString::from(format!("dlr-{id}")), "x", cx).tooltip(crate::ui::app::sidebar_tooltip("Remove from list", None)).on_click(move |_, _, cx| crate::downloads::remove(id, cx)))),
             );
         }
         if jobs.is_empty() {
@@ -122,7 +129,7 @@ impl Render for DownloadsPage {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .when(jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued)), |d| {
+                                    .when(jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued | JobStatus::Paused)), |d| {
                                         d.child(pill("dl-clear", Some("list-x"), "Clear list", cx).on_click(|_, _, cx| crate::downloads::clear_history(cx)))
                                     })
                                     .child(pill("dl-change", Some("folder-cog"), "Change folder", cx).on_click(|_, _, cx| {

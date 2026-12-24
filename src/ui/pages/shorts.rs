@@ -700,7 +700,6 @@ impl ShortsPage {
                                         .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(Some(id.clone()), params.clone(), window, cx))),
                                 )
                             })
-                            .when(c.hearted, |d| d.child(icon("heart").size_4().text_color(rgb(0xff0033))))
                             .children(toggle),
                     )
                     .children(self.comment_editor(Some(&c.id), cx)),
@@ -714,7 +713,7 @@ impl ShortsPage {
         };
         let mut col = div().flex().flex_col();
         match r {
-            None => col = col.child(thread_branch(spinner(cx).into_any_element(), true, size, p.border)),
+            None => col = col.child(thread_branch(skeleton_comments(2, cx), true, size, p.border)),
             Some(Err(e)) => col = col.child(thread_branch(div().text_xs().text_color(p.text2).child(e).into_any_element(), true, size, p.border)),
             Some(Ok((list, cont))) => {
                 // replies to replies nest under the reply they answer
@@ -823,7 +822,7 @@ impl ShortsPage {
             }
         }
         match &self.comments {
-            None | Some(Load::Loading) => body = body.child(div().py_8().flex().justify_center().child(spinner(cx))),
+            None | Some(Load::Loading) => body = body.child(skeleton_comments(4, cx)),
             Some(Load::Error(e)) => body = body.child(div().text_sm().text_color(p.text2).child(t(e).to_string())),
             Some(Load::Ready(page)) => {
                 let (list, more) = (page.comments.clone(), page.continuation.clone());
@@ -941,7 +940,18 @@ impl Render for ShortsPage {
         }
         if self.list.is_empty() {
             crate::ui::slot::clear_slot(cx);
-            return div().size_full().flex().items_center().justify_center().child(if self.loading { spinner(cx).into_any_element() } else { empty_state("zap", "No Shorts found", "", cx).into_any_element() }).into_any_element();
+            let sk = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.08) };
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if self.loading {
+                    div().w(px(360.)).h(px(640.)).rounded_2xl().bg(sk).into_any_element()
+                } else {
+                    empty_state("zap", "No Shorts found", "", cx).into_any_element()
+                })
+                .into_any_element();
         }
         let v = self.list[self.idx].clone();
         let rem = window.rem_size();

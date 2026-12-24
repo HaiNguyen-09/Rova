@@ -1131,7 +1131,7 @@ impl WatchPage {
                                     .active(move |st| st.bg(btn_active))
                                     .tooltip(|window, cx| Tooltip::new(translate("Download")).build(window, cx))
                                     .on_click(move |ev, window, cx| {
-                                        open_menu(ev.position(), download_menu_items(&v_dl, ev.position()), window, cx);
+                                        crate::ui::download_menu::open(ev.position(), v_dl.clone(), window, cx);
                                     }),
                             )
                             .child(
@@ -1156,7 +1156,7 @@ impl WatchPage {
                                     .hover(move |st| st.bg(btn_hover))
                                     .active(move |st| st.bg(btn_active))
                                     .on_click(move |ev, window, cx| {
-                                        open_menu(ev.position(), video_menu_items(&v_more), window, cx);
+                                        crate::ui::app::open_menu_tagged("w-more", ev.position(), video_menu_items(&v_more), window, cx);
                                     }),
                             ),
                     ),
@@ -1481,8 +1481,7 @@ impl WatchPage {
                                 let id = c.id.clone();
                                 d.child(pill(SharedString::from(format!("comment-reply-{}", id)), None, "Reply", cx)
                                     .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(Some(id.clone()), params.clone(), window, cx))))
-                            })
-                            .when(c.hearted, |d| d.child(icon("heart").size_4().text_color(rgb(0xff0033)))),
+                            }),
                     )
                     .children(self.comment_editor(Some(&c.id), cx))
                     .when_some(token.filter(|_| !is_reply), |d, tok| {
@@ -1529,7 +1528,7 @@ impl WatchPage {
             let line = reply_line_color(p);
             let mut col = div().flex().flex_col();
             match r {
-                None => col = col.child(thread_branch(spinner(cx).into_any_element(), true, 40., line)),
+                None => col = col.child(thread_branch(skeleton_comments(2, cx), true, 40., line)),
                 Some(Err(e)) => col = col.child(thread_branch(div().text_xs().text_color(p.text2).child(e).into_any_element(), true, 40., line)),
                 Some(Ok((list, cont))) => {
                     // replies to replies nest under the reply they answer
@@ -1571,7 +1570,7 @@ impl WatchPage {
             return div().py_4().text_sm().text_color(p.text2).child(if w.comments_token.is_none() { translate("Comments are turned off.") } else { "" }).into_any_element();
         };
         let data = match state {
-            Load::Loading => return spinner(cx).into_any_element(),
+            Load::Loading => return skeleton_comments(4, cx),
             Load::Error(e) => return selectable_text("watch-comments-err", tf!("Could not load comments: {0}", e)).py_4().text_sm().text_color(p.text2).into_any_element(),
             Load::Ready(c) => c.clone(),
         };
@@ -1764,7 +1763,7 @@ impl WatchPage {
             }
         }
         if self.comments_more_loading {
-            col = col.child(spinner(cx));
+            col = col.child(skeleton_comments(2, cx));
         } else if data.continuation.is_some() {
             col = col.child(div().py_4().text_center().text_xs().text_color(p.text3).child(translate("Scroll for more comments")));
         }
@@ -1800,8 +1799,11 @@ impl WatchPage {
             }));
         }
         let p = pal(cx);
+        let panel_bg = if p.dark { hsla(0., 0., 0.36, 0.5) } else { hsla(0., 0., 0.92, 0.5) };
+        let row_hover = if p.dark { hsla(0., 0., 0., 0.25) } else { hsla(0., 0., 0., 0.08) };
+        let row_active = if p.dark { hsla(0., 0., 0., 0.32) } else { hsla(0., 0., 0., 0.12) };
         let radius = rems(0.375 * thumbnail_corner_scale());
-        let mut list = div().id("chapters-list").flex().flex_col().max_h(px(480.)).overflow_y_scroll().py_1();
+        let mut list = div().id("chapters-list").flex().flex_col().gap_1().max_h(px(480.)).overflow_y_scroll().py_1();
         for (i, c) in chapters.iter().enumerate() {
             let t = c.start;
             let active = current == Some(i);
@@ -1814,8 +1816,8 @@ impl WatchPage {
                     .px_3()
                     .py_2()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(p.hover))
-                    .hover(move |s| s.bg(p.hover))
+                    .when(active, move |d| d.bg(row_active))
+                    .hover(move |s| s.bg(row_hover))
                     .child(match c.thumbnail.clone() {
                         Some(th) => img(SharedString::from(th)).w(px(112.)).h(px(63.)).flex_none().rounded(radius).into_any_element(),
                         None => div()
@@ -1852,24 +1854,26 @@ impl WatchPage {
                 .flex()
                 .flex_col()
                 .rounded_xl()
-                .border_1()
-                .border_color(p.border)
+                .bg(panel_bg)
                 .overflow_hidden()
-                .mb_4()
+                .mb_3()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .p_3()
+                        .px_3()
+                        .py_2()
                         // the panel's overflow_hidden clips to a rectangle, so the header rounds its own top corners
                         .rounded_t_xl()
-                        .bg(p.surface)
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .child(div().text_base().font_weight(FontWeight::BOLD).text_color(p.text).child(translate("Chapters")))
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(p.text).child(translate("Chapters")))
                                 .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", current.map(|c| c + 1).unwrap_or(0), chapters.len()))),
                         )
                         .child(icon_button("chp-close", "x", cx).on_click(|_, _, cx| {
@@ -2219,7 +2223,7 @@ impl WatchPage {
             // nothing queued: YouTube's suggestions, as autoplay would take them
             list = list.child(self.render_related(&w, cx));
         } else {
-            list = list.child(spinner(cx));
+            list = list.child(skeleton_compact_rows(height - px(140.), px(48.), cx));
         }
         let right = div()
             .flex()
@@ -2410,7 +2414,7 @@ impl WatchPage {
             );
         }
         if self.related_more_loading {
-            col = col.child(spinner(cx));
+            col = col.child(skeleton_compact_rows(px(280.), px(s.up_next_thumbnail_width as f32), cx));
         }
         col.into_any_element()
     }
@@ -2524,19 +2528,27 @@ impl Render for WatchPage {
             Load::Ready(w) => Some(w.clone()),
             _ => None,
         };
+        let comments_loading = !settings.hide_comments && matches!(self.comments, Some(Load::Loading));
+        let watch_ready = info.is_some() && !comments_loading;
         let primary_info: AnyElement = match (&self.info, &info) {
-            (_, Some(w)) => {
+            (_, Some(w)) if watch_ready => {
                 let i = self.render_info(w, cx);
                 let c = self.render_comments(w, cx);
                 div().flex().flex_col().child(i).child(c).into_any_element()
             }
             (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
-            _ => spinner(cx).into_any_element(),
+            _ => skeleton_watch_info(cx),
         };
         let chapters_panel = self.render_chapters_panel(cx);
         let queue_panel = self.render_queue_panel(window, cx);
         let chat_panel = self.render_chat((two_col && !theater).then_some(player_h), window, cx);
-        let related = info.as_ref().map(|w| self.render_related(w, cx));
+        let related = if watch_ready {
+            info.as_ref().map(|w| self.render_related(w, cx))
+        } else if !matches!(self.info, Load::Error(_)) {
+            Some(skeleton_compact_rows(vp.height - px(80.), px(settings.up_next_thumbnail_width as f32), cx))
+        } else {
+            None
+        };
         let secondary = div()
             .flex()
             .flex_col()

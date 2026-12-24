@@ -1,6 +1,7 @@
 pub mod app;
 pub mod app_icon;
 pub mod cards;
+pub mod download_menu;
 pub(crate) mod history;
 pub mod image_cache;
 pub mod music;
@@ -145,6 +146,33 @@ pub fn ui_rem_size() -> Pixels {
 
 pub const APP_FONT: &str = "Google Sans";
 
+/// Sentinel border_color (with zero border width and alpha 0) recognized by
+/// the DirectX11 renderer to paint a real GPU backdrop blur behind this quad.
+pub const BACKDROP_BLUR_MARKER: Hsla = Hsla { h: 0.123456, s: 0.654321, l: 0.5, a: 0.0 };
+
+/// Paints a real GPU-blurred backdrop behind the parent container using DirectX11,
+/// clipped to `radius` and tinted with `tint`. Must be placed as the first child of
+/// a `relative()` container (whose own `.bg(...)` is omitted when blur is active).
+pub fn backdrop_blur_layer(radius: Pixels, tint: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            window.paint_quad(quad(
+                bounds,
+                Corners::all(radius),
+                tint,
+                Edges::default(),
+                BACKDROP_BLUR_MARKER,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
 pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     let s = crate::store::settings_snapshot();
     let dark = match s.theme.as_str() {
@@ -183,7 +211,7 @@ pub fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
 /// A Lucide icon. Give it a `text_color`: an svg paints only with its own colour
 /// (it doesn't inherit the parent's), so one without stays invisible.
 pub fn icon(name: &str) -> Svg {
-    svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none().size_5()
+    svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none().size(rems(1.375))
 }
 
 // ───────────────────────── background work ─────────────────────────
@@ -339,7 +367,7 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .text_color(p.text)
         .hover(move |s| s.bg(p.hover))
         .active(move |s| s.bg(p.pressed()))
-        .when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_4().text_color(p.text)))
+        .when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(p.text)))
         .when(!label.is_empty(), |d| d.child(label))
 }
 
@@ -376,6 +404,220 @@ pub fn spinner(cx: &App) -> impl IntoElement {
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 ),
         )
+}
+
+// ───────────────────────── skeleton placeholders ─────────────────────────
+
+fn skeleton_colors(p: Pal) -> (Hsla, Hsla) {
+    if p.dark {
+        (hsla(0., 0., 1., 0.08), hsla(0., 0., 1., 0.05))
+    } else {
+        (hsla(0., 0., 0., 0.08), hsla(0., 0., 0., 0.05))
+    }
+}
+
+pub fn skeleton_video_card(card_w: Pixels, cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let (sk, sk2) = skeleton_colors(p);
+    let radius = rems(0.75 * thumbnail_corner_scale());
+    let thumb_h = card_w * (9.0 / 16.0);
+    div()
+        .flex()
+        .flex_col()
+        .w(card_w)
+        .flex_none()
+        .gap_3()
+        .child(div().w(card_w).h(thumb_h).rounded(radius).bg(sk))
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(div().size(px(36.)).flex_none().rounded_full().bg(sk))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().w(relative(0.85)).h(px(14.)).rounded_sm().bg(sk))
+                        .child(div().w(relative(0.55)).h(px(12.)).rounded_sm().bg(sk2)),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn skeleton_grid_row(columns: usize, card_w: Pixels, cx: &App) -> AnyElement {
+    let cols = columns.max(1);
+    div()
+        .flex()
+        .flex_nowrap()
+        .w_full()
+        .gap_4()
+        .children((0..cols).map(|_| skeleton_video_card(card_w, cx)))
+        .into_any_element()
+}
+
+pub fn skeleton_grid(_avail_w: Pixels, avail_h: Pixels, card_w: Pixels, columns: usize, cx: &App) -> AnyElement {
+    let est_row_h = f32::from(card_w) * (9.0 / 16.0) + 96.0;
+    let rows = ((f32::from(avail_h).max(200.0) / est_row_h).ceil() as usize).clamp(1, 4);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_6()
+        .children((0..rows).map(|_| skeleton_grid_row(columns, card_w, cx)))
+        .into_any_element()
+}
+
+pub fn skeleton_video_row(thumb_w: Pixels, cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let (sk, sk2) = skeleton_colors(p);
+    let radius = rems(0.75 * thumbnail_corner_scale());
+    let thumb_h = thumb_w * (9.0 / 16.0);
+    div()
+        .flex()
+        .w_full()
+        .gap_4()
+        .child(div().w(thumb_w).h(thumb_h).flex_none().rounded(radius).bg(sk))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_2p5()
+                .pt_1()
+                .child(div().w(relative(0.7)).h(px(16.)).rounded_sm().bg(sk))
+                .child(div().w(relative(0.4)).h(px(12.)).rounded_sm().bg(sk2))
+                .child(div().w(relative(0.55)).h(px(12.)).rounded_sm().bg(sk2)),
+        )
+        .into_any_element()
+}
+
+pub fn skeleton_video_rows(avail_h: Pixels, thumb_w: Pixels, cx: &App) -> AnyElement {
+    let est_row_h = f32::from(thumb_w) * (9.0 / 16.0) + 16.0;
+    let count = ((f32::from(avail_h).max(200.0) / est_row_h).ceil() as usize).clamp(1, 7);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_4()
+        .children((0..count).map(|_| skeleton_video_row(thumb_w, cx)))
+        .into_any_element()
+}
+
+pub fn skeleton_compact_row(thumb_w: Pixels, cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let (sk, sk2) = skeleton_colors(p);
+    let radius = rems(0.5 * thumbnail_corner_scale());
+    let thumb_h = thumb_w * (9.0 / 16.0);
+    div()
+        .flex()
+        .w_full()
+        .gap_2()
+        .child(div().w(thumb_w).h(thumb_h).flex_none().rounded(radius).bg(sk))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .pt_0p5()
+                .child(div().w(relative(0.85)).h(px(13.)).rounded_sm().bg(sk))
+                .child(div().w(relative(0.55)).h(px(11.)).rounded_sm().bg(sk2)),
+        )
+        .into_any_element()
+}
+
+pub fn skeleton_compact_rows(avail_h: Pixels, thumb_w: Pixels, cx: &App) -> AnyElement {
+    let est_row_h = f32::from(thumb_w) * (9.0 / 16.0) + 10.0;
+    let count = ((f32::from(avail_h).max(200.0) / est_row_h).ceil() as usize).clamp(2, 8);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_2p5()
+        .children((0..count).map(|_| skeleton_compact_row(thumb_w, cx)))
+        .into_any_element()
+}
+
+pub fn skeleton_comments(count: usize, cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let (sk, sk2) = skeleton_colors(p);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_4()
+        .py_2()
+        .children((0..count.max(1)).map(|_| {
+            div()
+                .flex()
+                .gap_3()
+                .child(div().size(px(40.)).flex_none().rounded_full().bg(sk))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().w(px(140.)).h(px(12.)).rounded_sm().bg(sk))
+                        .child(div().w(relative(0.9)).h(px(13.)).rounded_sm().bg(sk2))
+                        .child(div().w(relative(0.6)).h(px(13.)).rounded_sm().bg(sk2)),
+                )
+        }))
+        .into_any_element()
+}
+
+pub fn skeleton_watch_info(cx: &App) -> AnyElement {
+    let p = pal(cx);
+    let (sk, sk2) = skeleton_colors(p);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_4()
+        .pt_3()
+        .child(div().w(relative(0.65)).h(px(24.)).rounded_md().bg(sk))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().size(px(40.)).flex_none().rounded_full().bg(sk))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(div().w(px(140.)).h(px(14.)).rounded_sm().bg(sk))
+                                .child(div().w(px(90.)).h(px(11.)).rounded_sm().bg(sk2)),
+                        )
+                        .child(div().w(px(96.)).h(px(36.)).rounded_full().bg(sk)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(120.)).h(px(36.)).rounded_full().bg(sk))
+                        .child(div().size(px(36.)).rounded_full().bg(sk))
+                        .child(div().size(px(36.)).rounded_full().bg(sk))
+                        .child(div().size(px(36.)).rounded_full().bg(sk)),
+                ),
+        )
+        .child(div().w_full().h(px(88.)).rounded_xl().bg(sk2))
+        .child(skeleton_comments(3, cx))
+        .into_any_element()
 }
 
 pub fn localize_placeholder(

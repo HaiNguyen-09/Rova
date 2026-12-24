@@ -98,6 +98,8 @@ pub struct Settings {
     /// The user picked (or accepted) the download folder; until then the first download asks.
     pub download_dir_chosen: bool,
     pub download_format: String,
+    #[serde(default = "default_download_codec")]
+    pub download_codec: String,
     /// File name for downloads, with {title}, {channel} and {id}; empty is "{title} [{id}]"
     pub download_name: String,
     pub external_player: String,
@@ -176,6 +178,10 @@ pub struct Settings {
     pub only_youtube_playlists_in_save: bool,
     /// delete the downloaded installer/package after updating
     pub delete_installer_after_update: bool,
+}
+
+fn default_download_codec() -> String {
+    "h264".into()
 }
 
 impl Default for Settings {
@@ -269,6 +275,7 @@ impl Default for Settings {
                 .unwrap_or_default(),
             download_dir_chosen: true,
             download_format: "1080".into(),
+            download_codec: default_download_codec(),
             download_name: String::new(),
             external_player: String::new(),
             ui_scale: 1.0,

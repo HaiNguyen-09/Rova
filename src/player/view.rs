@@ -5,8 +5,7 @@ use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
 use crate::api::services;
 use crate::store;
-use crate::ui::app::{Route, UiState, navigate, open_menu};
-use crate::ui::cards::download_menu_items;
+use crate::ui::app::{Route, UiState, navigate};
 use crate::ui::{icon, icon_button, pal};
 use gpui_kit::*;
 use gpui_kit::prelude::*;
@@ -356,8 +355,8 @@ impl PlayerView {
                 player.update(cx, |p, _| p.refresh_ambient());
             }
             1 => {
-                let v = (f * 800.0).round() as u32;
-                store::update_settings(|s| s.ambilight_spread = v.min(800));
+                let v = (f * 1000.0).round() as u32;
+                store::update_settings(|s| s.ambilight_spread = v.min(1000));
             }
             2 => {
                 let v = (f * 50.0).round() as u32;
@@ -437,6 +436,10 @@ impl Render for PlayerView {
         let p = pal(cx);
         let pl = self.player.read(cx);
         let mini = self.mini;
+        if mini && self.menu.is_some() {
+            self.menu = None;
+            self.menu_hovered = false;
+        }
         let paused = pl.paused;
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
         let duration = pl.duration;
@@ -944,7 +947,7 @@ impl Render for PlayerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev, window, cx| {
                         cx.stop_propagation();
-                        open_menu(ev.position(), download_menu_items(&video, ev.position()), window, cx);
+                        crate::ui::download_menu::open(ev.position(), video.clone(), window, cx);
                     }),
             );
         }
@@ -1112,12 +1115,12 @@ impl Render for PlayerView {
                                     .px_5()
                                     .py_1p5()
                                     .rounded_full()
-                                    .bg(rgb(0x3ea6ff))
+                                    .bg(p.accent)
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0f0f0f))
+                                    .text_color(white())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x65b8ff)))
+                                    .hover(move |s| s.bg(p.accent.opacity(0.85)))
                                     .child(translate("Yes"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -2429,8 +2432,10 @@ impl PlayerView {
     }
 
     fn render_menu(&mut self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = pal(cx).accent;
         let pl = self.player.read(cx);
         let row = |id: SharedString, icon_name: Option<&str>, label: String, value: Option<String>, active: bool| {
+            let has_value = value.is_some();
             div()
                 .id(id)
                 .flex()
@@ -2440,13 +2445,21 @@ impl PlayerView {
                 .h_10()
                 .flex_none()
                 .w_full()
+                .overflow_hidden()
                 .cursor_pointer()
                 .text_sm()
                 .text_color(white())
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                .child(div().w_5().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size_5().text_color(white()))))
-                .child(div().flex_1().child(label))
-                .when_some(value, |d, v| d.child(div().text_color(hsla(0., 0., 1., 0.7)).child(v)).child(icon("chevron-right").size_4().text_color(white())))
+                .child(div().w_5().flex_none().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size_5().text_color(white()))))
+                .child(if has_value {
+                    div().flex_none().whitespace_nowrap().child(label)
+                } else {
+                    div().flex_1().min_w_0().truncate().child(label)
+                })
+                .when_some(value, |d, v| {
+                    d.child(div().flex_1().min_w_0().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(v))
+                        .child(icon("chevron-right").size_4().flex_none().text_color(white()))
+                })
         };
         let header = |title: &str, back: Menu, cx: &mut Context<Self>| {
             div()
@@ -2454,8 +2467,8 @@ impl PlayerView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .h_10()
+                .px_4()
+                .h_12()
                 .border_b_1()
                 .border_color(hsla(0., 0., 1., 0.2))
                 .cursor_pointer()
@@ -2566,7 +2579,7 @@ impl PlayerView {
                                 .w(px(36.))
                                 .h(px(20.))
                                 .rounded_full()
-                                .bg(if on { rgb(0x3ea6ff).into() } else { hsla(0., 0., 1., 0.28) })
+                                .bg(if on { accent } else { hsla(0., 0., 1., 0.28) })
                                 .child(
                                     div()
                                         .absolute()
@@ -2620,7 +2633,7 @@ impl PlayerView {
                                     .w(px(36.))
                                     .h(px(20.))
                                     .rounded_full()
-                                    .bg(if autoplay { rgb(0x3ea6ff).into() } else { hsla(0., 0., 1., 0.28) })
+                                    .bg(if autoplay { accent } else { hsla(0., 0., 1., 0.28) })
                                     .child(
                                         div()
                                             .absolute()
@@ -2661,8 +2674,41 @@ impl PlayerView {
                 let playing = pl.current_height();
                 top_header = Some(header("Quality", Menu::Main, cx).flex_none().into_any_element());
                 for q in quals {
+                    let badge = if q >= 2160 {
+                        Some("4K")
+                    } else if q >= 1440 {
+                        Some("2K")
+                    } else if q >= 1080 {
+                        Some("Full HD")
+                    } else {
+                        None
+                    };
                     body = body.child(
-                        row(SharedString::from(format!("q-{q}")), None, format!("{q}p{}", if q >= 2160 { " 4K" } else { "" }), None, q == cur)
+                        div()
+                            .id(SharedString::from(format!("q-{q}")))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .h_10()
+                            .flex_none()
+                            .w_full()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(white())
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                            .child(div().w_5().flex_none().when(q == cur, |d| d.child(icon("check").size_5().text_color(white()))))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_1()
+                                    .child(format!("{q}p"))
+                                    .when_some(badge, |d, b| {
+                                        d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(accent).child(b))
+                                    }),
+                            )
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 // set_quality keeps it as the default only when "Remember last quality" is on
                                 t.player.update(cx, |p, cx| p.set_quality(q, cx));
@@ -2795,9 +2841,10 @@ impl PlayerView {
                 } else {
                     format!("{:.1}s", s.ambilight_fade as f32 * 0.1)
                 };
+                let spread_pct = ((s.ambilight_spread as f32 / 10.0).round() as u32).min(100);
                 let sliders = [
                     (0usize, "Blur", format!("{}%", s.ambilight_blur), (s.ambilight_blur as f32 / 100.0).clamp(0.0, 1.0)),
-                    (1usize, "Spread", format!("{}%", s.ambilight_spread), (s.ambilight_spread as f32 / 800.0).clamp(0.0, 1.0)),
+                    (1usize, "Spread", format!("{spread_pct}%"), (s.ambilight_spread as f32 / 1000.0).clamp(0.0, 1.0)),
                     (2usize, "Fade in duration", fade_label, (s.ambilight_fade as f32 / 50.0).clamp(0.0, 1.0)),
                     (3usize, "Brightness", format!("{}%", s.ambilight_opacity), ((s.ambilight_opacity.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0)),
                 ];
@@ -2816,7 +2863,7 @@ impl PlayerView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_xs()
+                                    .text_sm()
                                     .child(div().text_color(white()).child(translate(label)))
                                     .child(div().text_color(hsla(0., 0., 1., 0.72)).child(val_str)),
                             )
@@ -2836,7 +2883,7 @@ impl PlayerView {
                                             .h(px(4.))
                                             .rounded_full()
                                             .bg(hsla(0., 0., 1., 0.25))
-                                            .child(div().h_full().rounded_full().w(relative(frac)).bg(rgb(0x3ea6ff)))
+                                            .child(div().h_full().rounded_full().w(relative(frac)).bg(accent))
                                             .child(div().absolute().top(px(-4.)).left(relative(frac)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white())),
                                     )
                                     .on_mouse_down(
@@ -2864,7 +2911,7 @@ impl PlayerView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .text_xs()
+                            .text_sm()
                             .child(div().text_color(white()).child(translate("Enable in layouts")))
                             .child(div().flex().gap_1().children([("all", "All"), ("default", "Default"), ("theater", "Theater")].into_iter().map(|(mode, lbl)| {
                                 let active = s.ambilight_layouts == mode;
@@ -2874,8 +2921,8 @@ impl PlayerView {
                                     .py_0p5()
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .bg(if active { hsla(208. / 360., 1., 0.62, 0.28) } else { hsla(0., 0., 1., 0.08) })
-                                    .text_color(if active { rgb(0x3ea6ff).into() } else { hsla(0., 0., 1., 0.85) })
+                                    .bg(if active { accent.opacity(0.28) } else { hsla(0., 0., 1., 0.08) })
+                                    .text_color(if active { accent } else { hsla(0., 0., 1., 0.85) })
                                     .hover(|st| st.bg(hsla(0., 0., 1., 0.16)))
                                     .child(translate(lbl))
                                     .on_click(cx.listener(move |t, _, _, cx| {
@@ -2909,7 +2956,7 @@ impl PlayerView {
                                     .w(px(36.))
                                     .h(px(20.))
                                     .rounded_full()
-                                    .bg(if s.ambilight { rgb(0x3ea6ff).into() } else { hsla(0., 0., 1., 0.28) })
+                                    .bg(if s.ambilight { accent } else { hsla(0., 0., 1., 0.28) })
                                     .child(
                                         div()
                                             .absolute()
@@ -2969,28 +3016,42 @@ impl PlayerView {
                 } else {
                     rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
                 }
-                top_header = Some(header("Options", Menu::Captions, cx).flex_none().into_any_element());
+                let mut hdr = header("Options", Menu::Captions, cx).justify_between().flex_none();
+                hdr = hdr.child(
+                    div()
+                        .id("co-reset")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(0., 0., 1., 0.78))
+                        .hover(|st| st.bg(hsla(0., 0., 1., 0.14)).text_color(white()))
+                        .child(translate("Reset"))
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            cx.stop_propagation();
+                            let d = store::Settings::default();
+                            store::update_settings(|s| {
+                                s.caption_font = d.caption_font;
+                                s.caption_color = d.caption_color;
+                                s.caption_size = d.caption_size;
+                                s.caption_opacity = d.caption_opacity;
+                                s.caption_background = d.caption_background;
+                                s.caption_bg_color = d.caption_bg_color;
+                                s.caption_bg_opacity = d.caption_bg_opacity;
+                                s.caption_edge = d.caption_edge;
+                            });
+                            t.player.read(cx).restyle_captions();
+                            cx.notify();
+                        })),
+                );
+                top_header = Some(hdr.into_any_element());
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
                     body = body.child(row(SharedString::from(format!("co-{i}")), None, translate(label).into(), Some(value), false).on_click(cx.listener(move |t, _, _, cx| {
                         t.menu = Some(Menu::CaptionPick(field));
                         cx.notify();
                     })));
                 }
-                body = body.child(row("co-reset".into(), None, translate("Reset").into(), None, false).on_click(cx.listener(|t, _, _, cx| {
-                    let d = store::Settings::default();
-                    store::update_settings(|s| {
-                        s.caption_font = d.caption_font;
-                        s.caption_color = d.caption_color;
-                        s.caption_size = d.caption_size;
-                        s.caption_opacity = d.caption_opacity;
-                        s.caption_background = d.caption_background;
-                        s.caption_bg_color = d.caption_bg_color;
-                        s.caption_bg_opacity = d.caption_bg_opacity;
-                        s.caption_edge = d.caption_edge;
-                    });
-                    t.player.read(cx).restyle_captions();
-                    cx.notify();
-                })));
             }
             Menu::CaptionPick(field) => {
                 use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};

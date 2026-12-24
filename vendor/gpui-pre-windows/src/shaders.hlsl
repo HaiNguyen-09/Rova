@@ -1266,3 +1266,61 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
 }
+
+// ───────────────────── backdrop blur (quarter-res separable Gaussian) ─────────────────────
+
+cbuffer BlurPassParams: register(b2) {
+    float2 blur_step;
+    float2 blur_pad;
+};
+
+struct BlurPassVertexOutput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+BlurPassVertexOutput backdrop_blur_pass_vertex(uint vertex_id: SV_VertexID) {
+    float2 uv = float2((vertex_id << 1u) & 2u, vertex_id & 2u);
+    BlurPassVertexOutput output;
+    output.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    output.uv = uv;
+    return output;
+}
+
+float4 backdrop_blur_pass_fragment(BlurPassVertexOutput input): SV_Target {
+    float2 uv = clamp(input.uv, float2(0.001, 0.001), float2(0.999, 0.999));
+    float2 o1 = blur_step * 1.38461538;
+    float2 o2 = blur_step * 3.23076923;
+    float4 c = t_sprite.Sample(s_sprite, uv) * 0.22702703;
+    c += t_sprite.Sample(s_sprite, clamp(uv + o1, float2(0.001, 0.001), float2(0.999, 0.999))) * 0.31621622;
+    c += t_sprite.Sample(s_sprite, clamp(uv - o1, float2(0.001, 0.001), float2(0.999, 0.999))) * 0.31621622;
+    c += t_sprite.Sample(s_sprite, clamp(uv + o2, float2(0.001, 0.001), float2(0.999, 0.999))) * 0.07027027;
+    c += t_sprite.Sample(s_sprite, clamp(uv - o2, float2(0.001, 0.001), float2(0.999, 0.999))) * 0.07027027;
+    return float4(c.rgb, 1.0);
+}
+
+QuadVertexOutput backdrop_blur_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    return quad_vertex(vertex_id, instance_id);
+}
+
+float4 backdrop_blur_quad_fragment(QuadFragmentInput input): SV_Target {
+    Quad quad = quads[input.quad_id];
+    float4 background_color = gradient_color(
+        quad.background,
+        input.position.xy,
+        quad.bounds,
+        input.background_solid,
+        input.background_color0,
+        input.background_color1
+    );
+    float2 uv = clamp(input.position.xy / global_viewport_size, float2(0.001, 0.001), float2(0.999, 0.999));
+    float4 blurred = t_sprite.Sample(s_sprite, uv);
+    float3 rgb = lerp(blurred.rgb, background_color.rgb, background_color.a);
+
+    bool unrounded = quad.corner_radii.top_left == 0.0 &&
+        quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 &&
+        quad.corner_radii.bottom_right == 0.0;
+    float alpha = unrounded ? 1.0 : saturate(0.5 - quad_sdf(input.position.xy, quad.bounds, quad.corner_radii));
+    return float4(rgb, alpha);
+}

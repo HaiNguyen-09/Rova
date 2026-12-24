@@ -203,7 +203,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+const BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -346,6 +346,14 @@ impl LruImageCache {
         stale.sort_unstable();
         self.evict_keys(stale, &mut total, cx);
     }
+}
+
+/// Frees cached images above budget immediately (e.g. when stopping the player).
+pub fn trim_now(cx: &mut App) {
+    let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) else { return };
+    images.update(cx, |c, cx| {
+        c.trim_in_place(cx);
+    });
 }
 
 /// Called when the user navigates: images drawn from now on belong to the new page.

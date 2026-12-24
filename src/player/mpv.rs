@@ -484,6 +484,7 @@ struct RenderShared {
     cv: Condvar,
     target: Mutex<(u32, u32)>,
     frame: Mutex<Option<VideoFrame>>,
+    free_bufs: Mutex<Vec<Vec<u8>>>,
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
@@ -536,6 +537,7 @@ impl Mpv {
                 cv: Condvar::new(),
                 target: Mutex::new((640, 360)),
                 frame: Mutex::new(None),
+                free_bufs: Mutex::new(Vec::new()),
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
@@ -702,9 +704,15 @@ impl Mpv {
                     // (the buffer is 64-byte aligned, so reading it as u32 is fine)
                     let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
                     let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    // a frame the UI never picked up gives its buffer back; otherwise a
-                    // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+                    // Reuse a buffer from a skipped or dropped frame to avoid 8 MB/frame heap churn.
+                    let mut data = r
+                        .frame
+                        .lock()
+                        .take()
+                        .map(|f| f.data)
+                        .filter(|d| d.capacity() >= bytes)
+                        .or_else(|| r.free_bufs.lock().pop().filter(|d| d.capacity() >= bytes))
+                        .unwrap_or_default();
                     data.clear();
                     data.reserve_exact(bytes);
                     let dst = data.spare_capacity_mut().as_mut_ptr() as *mut u32;
@@ -772,6 +780,20 @@ impl Mpv {
             self.redraw();
         }
         frame
+    }
+
+    pub fn recycle_buf(&self, mut buf: Vec<u8>) {
+        let (tw, th) = *self.render.target.lock();
+        let w = ((tw.max(16) + 15) / 16) * 16;
+        let needed = (w as usize) * (th.max(16) as usize) * 4;
+        if buf.capacity() < needed || buf.capacity() > needed.saturating_mul(2).max(16 * 1024 * 1024) {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.render.free_bufs.lock();
+        if pool.len() < 2 {
+            pool.push(buf);
+        }
     }
 
     pub fn command(&self, args: &[&str]) -> Result<()> {

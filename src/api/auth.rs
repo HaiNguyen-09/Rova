@@ -28,6 +28,8 @@ pub struct Account {
     pub name: String,
     pub handle: Option<String>,
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -547,6 +549,34 @@ impl HistorySession {
     }
 }
 
+fn find_email_in_json(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty()
+                && !t.starts_with('@')
+                && !t.contains(char::is_whitespace)
+                && t.contains('@')
+                && t.split('@').nth(1).is_some_and(|dom| dom.contains('.'))
+            {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Array(arr) => arr.iter().find_map(find_email_in_json),
+        Value::Object(map) => {
+            for k in ["email", "emailAddress", "title", "simpleText", "runs"] {
+                if let Some(found) = map.get(k).and_then(find_email_in_json) {
+                    return Some(found);
+                }
+            }
+            map.values().find_map(find_email_in_json)
+        }
+        _ => None,
+    }
+}
+
 fn fetch_account(token: &str) -> Result<Account> {
     let r = tv_call_with(token, "account/accounts_list", json!({ "accountReadMask": { "returnOwner": true } }))?;
     let item = crate::api::json::find(&r, "accountItem").or_else(|| crate::api::json::find(&r, "accountItemRenderer")).unwrap_or(&r);
@@ -557,37 +587,86 @@ fn fetch_account(token: &str) -> Result<Account> {
         .unwrap_or_else(|| "YouTube account".into());
     let handle = item.get("channelHandle").map(crate::api::json::text).filter(|s| !s.is_empty());
     let avatar = item.get("accountPhoto").and_then(crate::api::json::best_thumb);
-    Ok(Account { name, handle, avatar })
+    let email = crate::api::json::find(&r, "accountItemSectionHeaderRenderer")
+        .and_then(|h| h.get("title"))
+        .and_then(find_email_in_json)
+        .or_else(|| crate::api::json::find(&r, "googleAccountHeaderRenderer").and_then(|h| h.get("email")).and_then(find_email_in_json))
+        .or_else(|| find_email_in_json(&r));
+    Ok(Account { name, handle, avatar, email })
+}
+
+/// Fetches and stores the active account's email if it wasn't saved yet.
+pub fn ensure_account_email() -> bool {
+    if crate::incognito::active() {
+        return false;
+    }
+    let session = {
+        let s = state().lock();
+        match s.as_ref().filter(|s| !s.refresh_token.is_empty()) {
+            Some(st) if st.account.as_ref().is_some_and(|a| a.email.is_some()) => return false,
+            Some(st) => st.clone(),
+            None => return false,
+        }
+    };
+    let Some(token) = access_token_for(session) else {
+        return false;
+    };
+    let Ok(fresh) = fetch_account(&token) else {
+        return false;
+    };
+    let Some(email) = fresh.email else {
+        return false;
+    };
+    let mut store = accounts_store().lock();
+    if let Some(active) = store.active.and_then(|i| store.accounts.get_mut(i)) {
+        let mut acc = active.account.clone().unwrap_or_default();
+        acc.email = Some(email);
+        if acc.avatar.is_none() {
+            acc.avatar = fresh.avatar;
+        }
+        if acc.handle.is_none() {
+            acc.handle = fresh.handle;
+        }
+        active.account = Some(acc);
+        sync_active_to_state(&store);
+        return true;
+    }
+    false
 }
 
 /// Channel id -> avatar url, kept across launches. TV feed tiles carry no
-/// channel avatar, so they are filled in from here.
+/// channel avatar, so they are filled in from here. Only exact channel IDs are
+/// cached — never name-search guesses, which could assign another creator's avatar.
 fn avatar_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, String>> {
     static CACHE: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
-        let saved = crate::store::kv_get("channel_avatar_cache").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let saved = crate::store::kv_get("channel_avatar_cache_v2").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         parking_lot::Mutex::new(saved)
     })
 }
 
-/// Keys in the avatar cache: "id:<channel id>" -> avatar url and
-/// "name:<lowercase name>" -> "<channel id>|<avatar url>".
-fn name_key(n: &str) -> String {
-    format!("name:{}", n.trim().to_lowercase())
-}
-
 fn fill_avatars(page: &mut Page) {
     let cache = avatar_cache();
-    // what still needs a lookup: by id when we have one, otherwise by name
-    let (by_id, by_name): (Vec<String>, Vec<String>) = {
+    let subs = crate::store::subscriptions();
+    let mut sub_by_name: std::collections::HashMap<String, Option<(String, String)>> = std::collections::HashMap::new();
+    for s in &subs {
+        if let Some(a) = &s.avatar {
+            let key = s.name.trim().to_lowercase();
+            sub_by_name
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| Some((s.channel_id.clone(), a.clone())));
+        }
+    }
+    let (by_id, by_vid): (Vec<String>, Vec<String>) = {
         let mut c = cache.lock();
-        for s in crate::store::subscriptions() {
-            if let Some(a) = s.avatar {
+        for s in &subs {
+            if let Some(a) = &s.avatar {
                 c.entry(format!("id:{}", s.channel_id)).or_insert_with(|| a.clone());
-                c.entry(name_key(&s.name)).or_insert(format!("{}|{a}", s.channel_id));
             }
         }
-        let (mut by_id, mut by_name) = (Vec::new(), Vec::new());
+        let mut by_id = Vec::new();
+        let mut by_vid = Vec::new();
         for it in &page.items {
             let Item::Video(v) = it else { continue };
             match (&v.channel_id, &v.channel_avatar) {
@@ -595,15 +674,19 @@ fn fill_avatars(page: &mut Page) {
                     c.entry(format!("id:{id}")).or_insert_with(|| a.clone());
                 }
                 (Some(id), None) if !c.contains_key(&format!("id:{id}")) && !by_id.contains(id) => by_id.push(id.clone()),
-                (None, _) if !v.channel_name.is_empty() && !c.contains_key(&name_key(&v.channel_name)) && !by_name.contains(&v.channel_name) => {
-                    by_name.push(v.channel_name.clone())
+                (None, None) => {
+                    let sub_hit = !v.channel_name.is_empty()
+                        && matches!(sub_by_name.get(&v.channel_name.trim().to_lowercase()), Some(Some(_)));
+                    if !sub_hit && !c.contains_key(&format!("vid:{}", v.id)) && !by_vid.contains(&v.id) && by_vid.len() < 24 {
+                        by_vid.push(v.id.clone());
+                    }
                 }
                 _ => {}
             }
         }
-        (by_id, by_name)
+        (by_id, by_vid)
     };
-    if !by_id.is_empty() || !by_name.is_empty() {
+    if !by_id.is_empty() || !by_vid.is_empty() {
         let found: Vec<(String, String)> = std::thread::scope(|s| {
             let mut handles = Vec::new();
             for id in &by_id {
@@ -611,11 +694,16 @@ fn fill_avatars(page: &mut Page) {
                     crate::api::innertube::channel_avatar(id).ok().flatten().map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
                 }));
             }
-            for name in &by_name {
-                handles.push(s.spawn(move || match crate::api::innertube::channel_by_name(name) {
-                    Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
-                    // remember misses too, so the same name isn't searched on every load
-                    Ok(_) => vec![(name_key(name), String::new())],
+            for vid in &by_vid {
+                handles.push(s.spawn(move || match crate::api::innertube::video_channel_info(vid) {
+                    Ok(Some((cid, a))) => {
+                        let mut out = vec![(format!("vid:{vid}"), format!("{cid}|{a}"))];
+                        if !cid.is_empty() {
+                            out.push((format!("id:{cid}"), a));
+                        }
+                        out
+                    }
+                    Ok(None) => vec![(format!("vid:{vid}"), String::new())],
                     Err(_) => vec![],
                 }));
             }
@@ -625,14 +713,14 @@ fn fill_avatars(page: &mut Page) {
             let mut c = cache.lock();
             // kept across launches, so bounded
             if c.len() > 5000 {
-                c.retain(|k, v| k.starts_with("id:") && !v.is_empty());
+                c.retain(|k, v| (k.starts_with("id:") || k.starts_with("vid:")) && !v.is_empty());
                 if c.len() > 5000 {
                     c.clear();
                 }
             }
             c.extend(found);
             if let Ok(s) = serde_json::to_string(&*c) {
-                crate::store::kv_set("channel_avatar_cache", &s);
+                crate::store::kv_set("channel_avatar_cache_v2", &s);
             }
         }
     }
@@ -644,9 +732,17 @@ fn fill_avatars(page: &mut Page) {
         }
         if let Some(id) = &v.channel_id {
             v.channel_avatar = c.get(&format!("id:{id}")).cloned();
-        } else if let Some((id, a)) = c.get(&name_key(&v.channel_name)).and_then(|e| e.split_once('|')) {
-            v.channel_id = Some(id.to_string());
+        } else if let Some((cid, a)) = c.get(&format!("vid:{}", v.id)).and_then(|e| e.split_once('|')) {
+            if !cid.is_empty() {
+                v.channel_id = Some(cid.to_string());
+            }
             v.channel_avatar = Some(a.to_string());
+        } else if !v.channel_name.is_empty() {
+            // Only fill from subscriptions when there is a single unambiguous exact-name match.
+            if let Some(Some((id, a))) = sub_by_name.get(&v.channel_name.trim().to_lowercase()) {
+                v.channel_id = Some(id.clone());
+                v.channel_avatar = Some(a.clone());
+            }
         }
     }
 }
@@ -1118,7 +1214,7 @@ mod account_switch_tests {
             access_token: "t1".into(),
             refresh_token: "r1".into(),
             expires_at: 1000,
-            account: Some(Account { name: "Alice".into(), handle: Some("@alice".into()), avatar: None }),
+            account: Some(Account { name: "Alice".into(), handle: Some("@alice".into()), avatar: None, email: None }),
             history_key: Some(111),
             ..Default::default()
         };
@@ -1126,7 +1222,7 @@ mod account_switch_tests {
             access_token: "t2".into(),
             refresh_token: "r2".into(),
             expires_at: 2000,
-            account: Some(Account { name: "Bob".into(), handle: Some("@bob".into()), avatar: None }),
+            account: Some(Account { name: "Bob".into(), handle: Some("@bob".into()), avatar: None, email: None }),
             history_key: Some(222),
             ..Default::default()
         };

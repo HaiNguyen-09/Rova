@@ -499,7 +499,10 @@ impl Render for LibraryPage {
                     )
                 })
                 .when_some(self.yt.as_ref().map(|l| match l {
-                    Load::Loading => spinner(cx).into_any_element(),
+                    Load::Loading => {
+                        let (cols, _) = grid_columns(width, 260.0, window.rem_size());
+                        skeleton_grid_row(cols, w, cx)
+                    }
                     Load::Error(e) => div().text_sm().text_color(p.text2).child(tf!("Could not load your YouTube playlists: {0}", e)).into_any_element(),
                     Load::Ready(l) if l.is_empty() => div().text_sm().text_color(p.text2).child(translate("No playlists on your account yet")).into_any_element(),
                     Load::Ready(l) => grid(l.iter().map(|pl| playlist_card(pl, w, cx)).collect(), width).into_any_element(),

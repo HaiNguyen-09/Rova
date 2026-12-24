@@ -244,8 +244,47 @@ impl Render for ChannelPage {
         let has_more = self.continuation.is_some();
         maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
         let width = content_width(cx).min(px(1284.));
+        let vp_h = cx.global::<crate::ui::app::UiState>().viewport.height;
         let d = match &self.data {
-            Load::Loading => return page_scroll("ch-scroll", &self.scroll).child(spinner(cx)).into_any_element(),
+            Load::Loading => {
+                let (cols, cw) = grid_columns(width, 280.0, window.rem_size());
+                let sk = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.08) };
+                let sk2 = if p.dark { hsla(0., 0., 1., 0.05) } else { hsla(0., 0., 0., 0.05) };
+                return page_scroll("ch-scroll", &self.scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .px_6()
+                            .pt_6()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_6()
+                                    .w(width)
+                                    .child(div().w_full().h(width / 6.2).rounded_2xl().bg(sk))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_4()
+                                            .child(div().size(px(120.)).flex_none().rounded_full().bg(sk))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(div().w(px(240.)).h(px(26.)).rounded_md().bg(sk))
+                                                    .child(div().w(px(180.)).h(px(14.)).rounded_sm().bg(sk2))
+                                                    .child(div().w(px(110.)).h(px(36.)).rounded_full().bg(sk)),
+                                            ),
+                                    )
+                                    .child(skeleton_grid(width, vp_h - px(320.), cw, cols, cx)),
+                            ),
+                    )
+                    .into_any_element();
+            }
             Load::Error(e) => return page_scroll("ch-scroll", &self.scroll).child(error_state(e, cx)).into_any_element(),
             Load::Ready(d) => d.clone(),
         };
@@ -392,7 +431,10 @@ impl Render for ChannelPage {
         );
         let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
         let body: AnyElement = match &self.tab_items {
-            Load::Loading => spinner(cx).into_any_element(),
+            Load::Loading => {
+                let (cols, cw) = grid_columns(width, 280.0, window.rem_size());
+                skeleton_grid(width, vp_h - px(280.), cw, cols, cx)
+            }
             Load::Error(e) => error_state(e, cx).into_any_element(),
             Load::Ready(items) => {
                 let items: Vec<&Item> = items
@@ -411,7 +453,8 @@ impl Render for ChannelPage {
                     let (_, w) = grid_columns(width, 280.0, window.rem_size());
                     let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
                     if self.loading_more {
-                        col = col.child(spinner(cx));
+                        let (cols, cw) = grid_columns(width, 280.0, window.rem_size());
+                        col = col.child(skeleton_grid_row(cols, cw, cx));
                     }
                     col.into_any_element()
                 }

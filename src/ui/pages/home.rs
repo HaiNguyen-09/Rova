@@ -165,7 +165,7 @@ pub struct HomePage {
 enum FeedRow {
     Cards { indices: Vec<usize>, gap: Pixels },
     Shorts { indices: Vec<usize>, gap: Pixels },
-    Loading { gap: Pixels },
+    Loading { columns: usize, gap: Pixels },
 }
 
 fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: Pixels, rem: Pixels, cx: &App) -> Vec<FeedRow> {
@@ -249,7 +249,7 @@ fn render_feed_row(row: &FeedRow, items: &[Item], card_width: Pixels, cx: &mut A
                 ))
                 .into_any_element()
         }
-        FeedRow::Loading { gap } => div().pb(*gap).child(spinner(cx)).into_any_element(),
+        FeedRow::Loading { columns, gap } => div().pb(*gap).child(skeleton_grid_row(*columns, card_width, cx)).into_any_element(),
     }
 }
 
@@ -580,7 +580,7 @@ impl Render for HomePage {
             div().absolute().inset_0().px_6().pt_2().pb_24().child(content).into_any_element()
         };
         let body: AnyElement = match &self.items {
-            Load::Loading => message(spinner(cx).into_any_element()),
+            Load::Loading => message(skeleton_grid(width, cx.global::<crate::ui::app::UiState>().viewport.height - px(120.), card_width, columns, cx)),
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {
                 let items = items.clone();
@@ -589,7 +589,7 @@ impl Render for HomePage {
                     message(empty_state("tv", "Nothing here yet", "", cx).into_any_element())
                 } else {
                     if self.loading_more {
-                        rows.push(FeedRow::Loading { gap: rem * 6.0 });
+                        rows.push(FeedRow::Loading { columns, gap: rem * 6.0 });
                     } else if let Some(FeedRow::Cards { gap, .. } | FeedRow::Shorts { gap, .. }) = rows.last_mut() {
                         // Include the bottom margin in the last item's measured height
                         // so jumping to the end also reveals the last card's metadata.

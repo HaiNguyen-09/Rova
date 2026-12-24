@@ -558,9 +558,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "16MiB"),
+            ("demuxer-max-bytes", "12MiB"),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "12"),
+            ("demuxer-readahead-secs", "8"),
             ("cache-pause-initial", "no"),
             ("network-timeout", "10"),
             ("user-agent", ua),
@@ -713,7 +713,7 @@ impl Player {
                         let s = store::settings_snapshot();
                         if self.should_render_ambient(&s) {
                             let elapsed = self.last_ambient.elapsed();
-                            if elapsed >= std::time::Duration::from_millis(100) {
+                            if elapsed >= std::time::Duration::from_millis(200) {
                                 self.last_ambient = std::time::Instant::now();
                                 let dt = elapsed.as_secs_f32().clamp(0.016, 0.5);
                                 if let Some(amb) = build_ambient_frame(
@@ -1754,7 +1754,8 @@ impl Player {
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
         mpv.set("sub-ass-override", "force");
-        mpv.set("sub-font-size", &s.caption_size.to_string());
+        let eff_size = ((s.caption_size as f32) * caption_font_scale(&s.caption_font)).round() as u32;
+        mpv.set("sub-font-size", &eff_size.to_string());
         mpv.set("sub-font", caption_font(&s.caption_font));
         mpv.set("sub-bold", "no");
         mpv.set("sub-margin-x", "16");
@@ -2504,9 +2505,10 @@ impl Player {
         self.seeking_since = None;
         self.seeking_spinner_task = None;
         crate::player::proxy::cancel_stale(self.proxy_owner);
-        if let Some(m) = &self.mpv {
+        if let Some(m) = self.mpv.take() {
             let _ = m.command(&["stop"]);
         }
+        self.engine_generation += 1;
         self.video = None;
         self.streams = None;
         self.loading = false;
@@ -2520,6 +2522,7 @@ impl Player {
         for old in self.old_frames.drain(..) {
             cx.drop_image(old, None);
         }
+        crate::ui::image_cache::trim_now(cx);
         self.sync_idle(cx);
         cx.notify();
     }
@@ -3077,6 +3080,16 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
+
+pub fn caption_font_scale(key: &str) -> f32 {
+    match key {
+        "sans" => 0.97,
+        "serif" => 1.04,
+        "mono" => 1.05,
+        "casual" => 0.88,
+        _ => 1.0,
+    }
+}
 
 pub fn caption_font(key: &str) -> &'static str {
     match key {

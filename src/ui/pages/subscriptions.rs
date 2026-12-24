@@ -352,7 +352,7 @@ impl Render for FeedPage {
         let rows = self.rows.clone();
         let body = if rows.is_empty() {
             if self.refreshing {
-                spinner(cx).into_any_element()
+                skeleton_grid(width, cx.global::<crate::ui::app::UiState>().viewport.height - px(160.), card_w, columns, cx)
             } else if kind == Kind::Shorts && !s.feed_include_shorts && (self.profile.is_some() || self.account_feed.is_none()) {
                 // Shorts are only fetched when the feed includes them (#275): say so
                 // instead of a bare "No videos", and offer to turn them on

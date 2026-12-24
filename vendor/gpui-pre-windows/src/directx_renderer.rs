@@ -79,8 +79,37 @@ struct DirectXResources {
     path_intermediate_msaa_texture: ID3D11Texture2D,
     path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
 
+    // Quarter-resolution backdrop blur scratch textures
+    blur_src_tex: ID3D11Texture2D,
+    blur_src_srv: Option<ID3D11ShaderResourceView>,
+    blur_tex_a: ID3D11Texture2D,
+    blur_rtv_a: Option<ID3D11RenderTargetView>,
+    blur_srv_a: Option<ID3D11ShaderResourceView>,
+    blur_tex_b: ID3D11Texture2D,
+    blur_rtv_b: Option<ID3D11RenderTargetView>,
+    blur_srv_b: Option<ID3D11ShaderResourceView>,
+    blur_viewport: D3D11_VIEWPORT,
+    blur_size: (u32, u32),
+
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlurPassParams {
+    blur_step: [f32; 2],
+    blur_pad: [f32; 2],
+}
+
+fn is_backdrop_blur_quad(quad: &Quad) -> bool {
+    quad.border_widths.top.0 == 0.0
+        && quad.border_widths.right.0 == 0.0
+        && quad.border_widths.bottom.0 == 0.0
+        && quad.border_widths.left.0 == 0.0
+        && (quad.border_color.h - 0.123456).abs() < 1e-4
+        && (quad.border_color.s - 0.654321).abs() < 1e-4
+        && quad.border_color.a == 0.0
 }
 
 struct DirectXRenderPipelines {
@@ -92,6 +121,14 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    blur_pass_vs: ID3D11VertexShader,
+    blur_pass_ps: ID3D11PixelShader,
+    blur_pass_blend: ID3D11BlendState,
+    blur_pass_params: Option<ID3D11Buffer>,
+    blur_quad_vs: ID3D11VertexShader,
+    blur_quad_ps: ID3D11PixelShader,
+    blur_quad_blend: ID3D11BlendState,
+    blur_sampler: Option<ID3D11SamplerState>,
 }
 
 struct DirectXGlobalElements {
@@ -368,7 +405,35 @@ impl DirectXRenderer {
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
             match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => self.draw_quads(range.start, range.len()),
+                PrimitiveBatch::Quads(range) => {
+                    let start = range.start;
+                    let end = range.end;
+                    if !scene.quads[start..end].iter().any(is_backdrop_blur_quad) {
+                        self.draw_quads(start, end - start)
+                    } else {
+                        let mut seg_start = start;
+                        let mut res = Ok(());
+                        for i in start..end {
+                            if is_backdrop_blur_quad(&scene.quads[i]) {
+                                if i > seg_start {
+                                    res = self.draw_quads(seg_start, i - seg_start);
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                }
+                                res = self.draw_backdrop_blur_quad(i);
+                                if res.is_err() {
+                                    break;
+                                }
+                                seg_start = i + 1;
+                            }
+                        }
+                        if res.is_ok() && seg_start < end {
+                            res = self.draw_quads(seg_start, end - seg_start);
+                        }
+                        res
+                    }
+                }
                 PrimitiveBatch::Paths(range) => {
                     let paths = &scene.paths[range];
                     self.draw_paths_to_intermediate(paths)?;
@@ -610,6 +675,81 @@ impl DirectXRenderer {
             start as u32,
             len as u32,
         )
+    }
+
+    fn draw_backdrop_blur_quad(&mut self, quad_index: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let render_target = resources.render_target.as_ref().context("render target missing")?;
+        let ctx = &devices.device_context;
+        let (bw, bh) = (resources.blur_size.0.max(1) as f32, resources.blur_size.1.max(1) as f32);
+        let blur_params = self
+            .pipelines
+            .blur_pass_params
+            .as_ref()
+            .context("blur pass params missing")?;
+
+        unsafe {
+            // Snapshot current frame before blurring into quarter-res ping-pong targets.
+            ctx.CopyResource(&resources.blur_src_tex, render_target);
+
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.pipelines.blur_pass_vs, None);
+            ctx.PSSetShader(&self.pipelines.blur_pass_ps, None);
+            ctx.OMSetBlendState(&self.pipelines.blur_pass_blend, None, 0xFFFFFFFF);
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.pipelines.blur_sampler)));
+            ctx.PSSetConstantBuffers(2, Some(slice::from_ref(&self.pipelines.blur_pass_params)));
+            ctx.RSSetViewports(Some(slice::from_ref(&resources.blur_viewport)));
+
+            let run_pass = |srv: &Option<ID3D11ShaderResourceView>,
+                            rtv: &Option<ID3D11RenderTargetView>,
+                            step: [f32; 2]|
+             -> Result<()> {
+                let p = BlurPassParams { blur_step: step, blur_pad: [0.0, 0.0] };
+                update_buffer(ctx, blur_params, &[p])?;
+                ctx.PSSetShaderResources(0, Some(&[None]));
+                ctx.OMSetRenderTargets(Some(slice::from_ref(rtv)), None);
+                ctx.PSSetShaderResources(0, Some(slice::from_ref(srv)));
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResources(0, Some(&[None]));
+                Ok(())
+            };
+
+            run_pass(&resources.blur_src_srv, &resources.blur_rtv_a, [1.5 / bw, 0.0])?;
+            run_pass(&resources.blur_srv_a, &resources.blur_rtv_b, [0.0, 1.5 / bh])?;
+            run_pass(&resources.blur_srv_b, &resources.blur_rtv_a, [2.5 / bw, 0.0])?;
+            run_pass(&resources.blur_srv_a, &resources.blur_rtv_b, [0.0, 2.5 / bh])?;
+
+            // Restore main render target and draw the rounded blurred quad.
+            ctx.OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+            ctx.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+
+            let batch_buf = self
+                .globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?;
+            let batch_params = BatchParams {
+                start_index: quad_index as u32,
+                _padding: [0, 0, 0],
+            };
+            update_buffer(ctx, batch_buf, &[batch_params])?;
+
+            set_pipeline_state(
+                ctx,
+                slice::from_ref(&self.pipelines.quad_pipeline.view),
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                &self.pipelines.blur_quad_vs,
+                &self.pipelines.blur_quad_ps,
+                &self.pipelines.blur_quad_blend,
+            );
+            ctx.PSSetShaderResources(0, Some(slice::from_ref(&resources.blur_srv_b)));
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.pipelines.blur_sampler)));
+            ctx.DrawInstanced(4, 1, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+        }
+        Ok(())
     }
 
     fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
@@ -898,6 +1038,18 @@ impl DirectXResources {
             path_intermediate_msaa_view,
             viewport,
         ) = create_resources(devices, &swap_chain, width, height)?;
+        let (
+            blur_src_tex,
+            blur_src_srv,
+            blur_tex_a,
+            blur_rtv_a,
+            blur_srv_a,
+            blur_tex_b,
+            blur_rtv_b,
+            blur_srv_b,
+            blur_viewport,
+            blur_size,
+        ) = create_blur_textures(&devices.device, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
@@ -908,6 +1060,16 @@ impl DirectXResources {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_view,
             path_intermediate_srv,
+            blur_src_tex,
+            blur_src_srv,
+            blur_tex_a,
+            blur_rtv_a,
+            blur_srv_a,
+            blur_tex_b,
+            blur_rtv_b,
+            blur_srv_b,
+            blur_viewport,
+            blur_size,
             viewport,
         })
     }
@@ -928,12 +1090,34 @@ impl DirectXResources {
             path_intermediate_msaa_view,
             viewport,
         ) = create_resources(devices, &self.swap_chain, width, height)?;
+        let (
+            blur_src_tex,
+            blur_src_srv,
+            blur_tex_a,
+            blur_rtv_a,
+            blur_srv_a,
+            blur_tex_b,
+            blur_rtv_b,
+            blur_srv_b,
+            blur_viewport,
+            blur_size,
+        ) = create_blur_textures(&devices.device, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.path_intermediate_texture = path_intermediate_texture;
         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
         self.path_intermediate_msaa_view = path_intermediate_msaa_view;
         self.path_intermediate_srv = path_intermediate_srv;
+        self.blur_src_tex = blur_src_tex;
+        self.blur_src_srv = blur_src_srv;
+        self.blur_tex_a = blur_tex_a;
+        self.blur_rtv_a = blur_rtv_a;
+        self.blur_srv_a = blur_srv_a;
+        self.blur_tex_b = blur_tex_b;
+        self.blur_rtv_b = blur_rtv_b;
+        self.blur_srv_b = blur_srv_b;
+        self.blur_viewport = blur_viewport;
+        self.blur_size = blur_size;
         self.viewport = viewport;
         Ok(())
     }
@@ -998,6 +1182,50 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
 
+        let blur_pass_vs = create_vertex_shader(
+            device,
+            RawShaderBytes::new(ShaderModule::BackdropBlurPass, ShaderTarget::Vertex)?.as_bytes(),
+        )?;
+        let blur_pass_ps = create_fragment_shader(
+            device,
+            RawShaderBytes::new(ShaderModule::BackdropBlurPass, ShaderTarget::Fragment)?.as_bytes(),
+        )?;
+        let blur_pass_blend = unsafe {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0].BlendEnable = false.into();
+            desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let mut state = None;
+            device.CreateBlendState(&desc, Some(&mut state))?;
+            state.unwrap()
+        };
+        let blur_pass_params = create_constant_buffer::<BlurPassParams>(device)?;
+        let blur_quad_vs = create_vertex_shader(
+            device,
+            RawShaderBytes::new(ShaderModule::BackdropBlurQuad, ShaderTarget::Vertex)?.as_bytes(),
+        )?;
+        let blur_quad_ps = create_fragment_shader(
+            device,
+            RawShaderBytes::new(ShaderModule::BackdropBlurQuad, ShaderTarget::Fragment)?.as_bytes(),
+        )?;
+        let blur_quad_blend = create_blend_state(device)?;
+        let blur_sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            output
+        };
+
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
@@ -1007,6 +1235,14 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            blur_pass_vs,
+            blur_pass_ps,
+            blur_pass_blend,
+            blur_pass_params,
+            blur_quad_vs,
+            blur_quad_ps,
+            blur_quad_blend,
+            blur_sampler,
         })
     }
 }
@@ -1350,6 +1586,84 @@ fn create_swap_chain(
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
     unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
     Ok(swap_chain)
+}
+
+fn create_blur_textures(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(
+    ID3D11Texture2D,
+    Option<ID3D11ShaderResourceView>,
+    ID3D11Texture2D,
+    Option<ID3D11RenderTargetView>,
+    Option<ID3D11ShaderResourceView>,
+    ID3D11Texture2D,
+    Option<ID3D11RenderTargetView>,
+    Option<ID3D11ShaderResourceView>,
+    D3D11_VIEWPORT,
+    (u32, u32),
+)> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let bw = (w / 4).max(1);
+    let bh = (h / 4).max(1);
+    let make_tex = |tw: u32, th: u32, bind: u32| -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: tw,
+            Height: th,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+        Ok(tex.unwrap())
+    };
+    let blur_src_tex = make_tex(w, h, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
+    let mut blur_src_srv = None;
+    unsafe { device.CreateShaderResourceView(&blur_src_tex, None, Some(&mut blur_src_srv))? };
+
+    let rw_bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+    let blur_tex_a = make_tex(bw, bh, rw_bind)?;
+    let mut blur_rtv_a = None;
+    let mut blur_srv_a = None;
+    unsafe {
+        device.CreateRenderTargetView(&blur_tex_a, None, Some(&mut blur_rtv_a))?;
+        device.CreateShaderResourceView(&blur_tex_a, None, Some(&mut blur_srv_a))?;
+    }
+    let blur_tex_b = make_tex(bw, bh, rw_bind)?;
+    let mut blur_rtv_b = None;
+    let mut blur_srv_b = None;
+    unsafe {
+        device.CreateRenderTargetView(&blur_tex_b, None, Some(&mut blur_rtv_b))?;
+        device.CreateShaderResourceView(&blur_tex_b, None, Some(&mut blur_srv_b))?;
+    }
+    let blur_viewport = D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: bw as f32,
+        Height: bh as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    Ok((
+        blur_src_tex,
+        blur_src_srv,
+        blur_tex_a,
+        blur_rtv_a,
+        blur_srv_a,
+        blur_tex_b,
+        blur_rtv_b,
+        blur_srv_b,
+        blur_viewport,
+        (bw, bh),
+    ))
 }
 
 #[inline]
@@ -1716,6 +2030,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropBlurPass,
+        BackdropBlurQuad,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1788,6 +2104,14 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropBlurPass => match target {
+                    ShaderTarget::Vertex => BACKDROP_BLUR_PASS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_BLUR_PASS_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropBlurQuad => match target {
+                    ShaderTarget::Vertex => BACKDROP_BLUR_QUAD_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_BLUR_QUAD_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1869,6 +2193,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::BackdropBlurPass => "backdrop_blur_pass",
+                ShaderModule::BackdropBlurQuad => "backdrop_blur_quad",
             }
         }
     }
