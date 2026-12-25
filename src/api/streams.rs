@@ -470,7 +470,6 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
             continue;
         }
         out.push(StreamFormat {
-            itag: 0,
             url: url.trim().to_string(),
             mime: "application/vnd.apple.mpegurl".into(),
             codecs,
@@ -766,7 +765,6 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
     };
     let is_audio = mime.starts_with("audio");
     Some(StreamFormat {
-        itag: f.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32,
         url,
         is_audio,
         bitrate: f.get("bitrate").and_then(Value::as_u64).unwrap_or(0),
@@ -979,12 +977,10 @@ fn parse_player(r: &Value) -> StreamInfo {
     let vd = r.get("videoDetails").cloned().unwrap_or(Value::Null);
     let sd = r.get("streamingData").cloned().unwrap_or(Value::Null);
     let mut info = StreamInfo {
-        id: s(&vd, "/videoId").unwrap_or_default(),
         title: s(&vd, "/title").unwrap_or_default(),
         author: s(&vd, "/author").unwrap_or_default(),
         channel_id: s(&vd, "/channelId").unwrap_or_default(),
         length_secs: s(&vd, "/lengthSeconds").and_then(|x| x.parse().ok()).unwrap_or(0),
-        view_count: s(&vd, "/viewCount").and_then(|x| x.parse().ok()),
         description: s(&vd, "/shortDescription").unwrap_or_default(),
         is_live: vd.get("isLive").and_then(Value::as_bool).unwrap_or(false),
         hls_url: s(&sd, "/hlsManifestUrl"),
@@ -1217,14 +1213,14 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
     hide_window(&mut cmd);
     let out = cmd.output()?;
-    let result = ytdlp_inventory(video_id, &out);
+    let result = ytdlp_inventory(&out);
     if result.is_err() && crate::downloads::retry_with_ios(&String::from_utf8_lossy(&out.stderr)) {
         let mut retry = Command::new(cmd.get_program());
         retry.args(cmd.get_args()).arg("--extractor-args").arg(crate::downloads::YTDLP_IOS);
         retry.env("PYTHONIOENCODING", "utf-8");
         hide_window(&mut retry);
         if let Ok(o) = retry.output() {
-            if let Ok(info) = ytdlp_inventory(video_id, &o) {
+            if let Ok(info) = ytdlp_inventory(&o) {
                 return Ok(info);
             }
         }
@@ -1232,19 +1228,17 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     result
 }
 
-fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamInfo> {
+fn ytdlp_inventory(out: &std::process::Output) -> Result<StreamInfo> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(anyhow!("{}", stderr.lines().last().unwrap_or("yt-dlp failed")));
     }
     let v: Value = serde_json::from_slice(&out.stdout)?;
     let mut info = StreamInfo {
-        id: video_id.to_string(),
         title: s(&v, "/title").unwrap_or_default(),
         author: s(&v, "/channel").or_else(|| s(&v, "/uploader")).unwrap_or_default(),
         channel_id: s(&v, "/channel_id").unwrap_or_default(),
         length_secs: v.get("duration").and_then(Value::as_f64).unwrap_or(0.0) as u64,
-        view_count: v.get("view_count").and_then(Value::as_u64),
         description: s(&v, "/description").unwrap_or_default(),
         is_live: v.get("is_live").and_then(Value::as_bool).unwrap_or(false),
         source: "yt-dlp",
@@ -1269,7 +1263,6 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
         }
         let height = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
         let sf = StreamFormat {
-            itag: s(f, "/format_id").and_then(|x| x.split('-').next().and_then(|n| n.parse().ok())).unwrap_or(0),
             url,
             mime: format!("{}/{}", if vcodec == "none" { "audio" } else { "video" }, s(f, "/ext").unwrap_or_default()),
             codecs: if vcodec == "none" { acodec.clone() } else { vcodec.clone() },
@@ -1555,7 +1548,7 @@ mod tests {
         // direct URLs must actually serve data (a TV URL with an unsolved challenge gets 403)
         if let Some(v) = v.filter(|v| !s.hls_only && v.url.starts_with("https://")) {
             let bytes = http::get_bytes(&format!("{}&range=0-1000000", v.url), &[]).unwrap();
-            println!("downloaded {} bytes of itag {}", bytes.len(), v.itag);
+            println!("downloaded {} bytes of {}", bytes.len(), v.quality_label);
             assert!(bytes.len() > 500_000);
         }
     }

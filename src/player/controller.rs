@@ -132,8 +132,6 @@ pub struct Player {
     queue_scroll_y: Option<(u64, Pixels)>,
     pub chapters: Vec<Chapter>,
     pub heatmap: Vec<(f64, f64, f32)>,
-    /// archived annotations of the current video
-    pub annotations: Arc<Vec<crate::api::annotations::Annotation>>,
     /// YouTube end-screen cards (#334)
     pub endscreen: Arc<Vec<crate::api::types::EndScreenElement>>,
     /// average colour of recent frames, for the ambient glow
@@ -355,7 +353,6 @@ impl Player {
             queue_scroll_y: None,
             chapters: Vec::new(),
             heatmap: Vec::new(),
-            annotations: Arc::new(Vec::new()),
             endscreen: Arc::new(Vec::new()),
             ambient_frame: None,
             old_ambient_frames: Vec::new(),
@@ -695,7 +692,11 @@ impl Player {
         match ev {
             MpvEvent::Frame => {
                 if !self.foreground && !self.in_pip {
-                    if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
+                    if let Some(mpv) = &self.mpv {
+                        if let Some(f) = mpv.take_frame() {
+                            mpv.recycle_buf(f.data);
+                        }
+                    }
                     return;
                 }
                 let t0 = std::time::Instant::now();
@@ -706,6 +707,7 @@ impl Player {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
                         if self.hold_picture == Some(f.picture_serial) {
+                            m.recycle_buf(f.data);
                             return;
                         }
                         self.hold_picture = None;
@@ -1094,12 +1096,6 @@ impl Player {
         self.queue_scroll_y = None;
     }
 
-    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
-        self.reset_queue();
-        cx.emit(PlayerEvent::QueueChanged);
-        cx.notify();
-    }
-
     /// Drops watched videos (90% played, see `store::is_watched`) from the
     /// queue, keeping the one that is playing. Returns how many were removed.
     pub fn remove_watched(&mut self, watched: &HashSet<String>, cx: &mut Context<Self>) -> usize {
@@ -1395,7 +1391,6 @@ impl Player {
         self.storyboard = None;
         self.chapters.clear();
         self.heatmap.clear();
-        self.annotations = Arc::new(Vec::new());
         self.endscreen = Arc::new(Vec::new());
         self.clear_ambient(cx);
         self.auto_crop = Default::default();
@@ -1526,22 +1521,6 @@ impl Player {
             let _ = this.update(cx, |p, cx| {
                 if p.load_serial == serial && !list.is_empty() {
                     p.endscreen = Arc::new(list);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Fetches the current video's archived annotations (most videos have none).
-    pub fn load_annotations(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
-        let serial = self.load_serial;
-        cx.spawn(async move |this, cx| {
-            let list = blocking(move || crate::api::annotations::fetch(&id).unwrap_or_default()).await;
-            let _ = this.update(cx, |p, cx| {
-                if p.load_serial == serial && !list.is_empty() {
-                    p.annotations = Arc::new(list);
                     cx.notify();
                 }
             });
@@ -1889,24 +1868,6 @@ impl Player {
         cx.notify();
     }
 
-    /// Where "Jump ahead" goes: the next part of the video most viewers skip to.
-    pub fn jump_ahead_target(&self) -> Option<f64> {
-        let from = self.time + 5.0;
-        let later: Vec<&(f64, f64, f32)> = self.heatmap.iter().filter(|m| m.0 > from).collect();
-        let max = later.iter().map(|m| m.2).fold(0.0f32, f32::max);
-        if max <= 0.0 {
-            return None;
-        }
-        // first local peak that is close to the strongest one ahead
-        for (i, m) in later.iter().enumerate() {
-            let next = later.get(i + 1).map(|n| n.2).unwrap_or(0.0);
-            if m.2 >= max * 0.8 && m.2 >= next {
-                return Some(m.0);
-            }
-        }
-        None
-    }
-
     pub fn set_quality(&mut self, q: u32, cx: &mut Context<Self>) {
         self.note_activity();
         if q > 0 && store::settings_snapshot().remember_quality {
@@ -2217,11 +2178,6 @@ impl Player {
             }
         }
         self.seek_cache_target = target;
-    }
-
-    pub fn seek_by(&mut self, d: f64) {
-        let t = self.time + d;
-        self.seek_interactive(t);
     }
 
     pub fn keyboard_feedback(&self) -> Option<KeyboardFeedback> {

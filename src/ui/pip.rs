@@ -448,7 +448,6 @@ mod win_aspect {
     const WMSZ_TOPRIGHT: usize = 5;
     const WMSZ_BOTTOM: usize = 6;
     const WMSZ_BOTTOMLEFT: usize = 7;
-    const WMSZ_BOTTOMRIGHT: usize = 8;
 
     pub fn install(window: &gpui_kit::Window) {
         let Ok(h) = HasWindowHandle::window_handle(window) else { return };

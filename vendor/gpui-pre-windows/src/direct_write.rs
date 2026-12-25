@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    ffi::{c_uint, c_void},
+    ffi::c_void,
     mem::ManuallyDrop,
 };
 

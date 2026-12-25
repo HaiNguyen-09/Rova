@@ -271,8 +271,6 @@ const MATERIAL_ICONS: &[(&str, &str)] = &[
     ("icons/log-out.svg", r#"<path d="M216-144q-29.7 0-50.85-21.15Q144-186.3 144-216v-528q0-29.7 21.15-50.85Q186.3-816 216-816h228q15.3 0 25.65 10.29Q480-795.42 480-780.21t-10.35 25.71Q459.3-744 444-744H216v528h228q15.3 0 25.65 10.29Q480-195.42 480-180.21t-10.35 25.71Q459.3-144 444-144H216Zm462-300H419.96q-15.28 0-25.62-10.29Q384-464.58 384-479.79t10.34-25.71q10.34-10.5 25.62-10.5H678l-56-56q-11-11-11-25.57t11-25.5Q633-634 647.5-634t25.5 11l118 118q11 10.64 11 24.82T791-455L673-337q-11 11-25 10.5T622.52-338Q612-349 612-363.5t11-25.5l55-55Z"/>"#),
     // chat_bubble (default)
     ("icons/message-square.svg", r#"<path d="m240-240-82.88 82.88Q140-140 118-149.41q-22-9.4-22-33.59v-609q0-29.7 21.15-50.85Q138.3-864 168-864h624q29.7 0 50.85 21.15Q864-821.7 864-792v480q0 29.7-21.15 50.85Q821.7-240 792-240H240Zm-30-72h582v-480H168v522l42-42Zm-42 0v-480 480Z"/>"#),
-    // remove (default)
-    ("icons/minus.svg", r#"<path d="M268.02-444q-15.02 0-25.52-10.29t-10.5-25.5q0-15.21 10.35-25.71T268-516h423.98q15.02 0 25.52 10.29t10.5 25.5q0 15.21-10.35 25.71T692-444H268.02Z"/>"#),
     // lan (default)
     ("icons/network.svg", r#"<path d="M144-168v-96q0-29.7 21.15-50.85Q186.3-336 216-336h36v-108q0-29.7 21.15-50.85Q294.3-516 324-516h120v-108h-36q-29.7 0-50.85-21.15Q336-666.3 336-696v-96q0-29.7 21.18-50.85Q378.35-864 408.09-864h144.17Q582-864 603-842.85q21 21.15 21 50.85v96q0 29.7-21.15 50.85Q581.7-624 552-624h-36v108h120q29.7 0 50.85 21.15Q708-473.7 708-444v108h36.16Q774-336 795-314.85q21 21.15 21 50.85v96q0 29.7-21.18 50.85Q773.65-96 743.91-96H599.74Q570-96 549-117.15 528-138.3 528-168v-96q0-29.7 21.15-50.85Q570.3-336 600-336h36v-108H324v108h36.16Q390-336 411-314.85q21 21.15 21 50.85v96q0 29.7-21.18 50.85Q389.65-96 359.91-96H215.74Q186-96 165-117.15 144-138.3 144-168Zm264-528h144v-96H408v96ZM216-168h144v-96H216v96Zm384 0h144v-96H600v96ZM480-691ZM360-264Zm240 0Z"/>"#),
     // palette (default)
@@ -347,41 +345,8 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        if path == "brand/logo-28.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/28.png"))));
-        }
-        if path == "brand/logo-32.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/32.png"))));
-        }
-        if path == "brand/logo-42.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/42.png"))));
-        }
-        if path == "brand/logo-56.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/56.png"))));
-        }
-        if path == "brand/logo-64.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/64.png"))));
-        }
-        if path == "brand/logo-128.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/128.png"))));
-        }
-        if path == "brand/logo-256.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/256.png"))));
-        }
-        if path == "brand/logo.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.png"))));
-        }
         if path == "brand/union.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo/union.svg"))));
-        }
-        if let Some(w_str) = path.strip_prefix("brand/union-").and_then(|p| p.strip_suffix(".svg")) {
-            if let Ok(w) = w_str.parse::<u32>() {
-                let w = w.clamp(16, 512);
-                let h = ((w as f64) * 1405.0 / 1350.0).round() as u32;
-                let svg = include_str!("../assets/logo/union.svg")
-                    .replacen("width=\"1350\" height=\"1405\"", &format!("width=\"{w}\" height=\"{h}\""), 1);
-                return Ok(Some(Cow::Owned(svg.into_bytes())));
-            }
         }
         // Keep the 3 Windows caption buttons on the original Lucide icons.
         match path {

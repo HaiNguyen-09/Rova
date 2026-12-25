@@ -1271,10 +1271,6 @@ fn repaint_while(flag: &'static AtomicBool, cx: &mut App) {
     .detach();
 }
 
-fn download_github_asset((repo, release, name): (&str, &str, &str), dest: &std::path::Path) -> anyhow::Result<()> {
-    download_github_asset_progress((repo, release, name), dest, None)
-}
-
 fn download_github_asset_progress(
     (repo, release, name): (&str, &str, &str),
     dest: &std::path::Path,
@@ -1478,7 +1474,7 @@ mod fetch_tests {
     #[ignore]
     fn verified_download() {
         let p = std::env::temp_dir().join("st-ytdlp-test");
-        super::download_github_asset(super::YTDLP_ASSET, &p).unwrap();
+        super::download_github_asset_progress(super::YTDLP_ASSET, &p, None).unwrap();
         assert!(std::fs::metadata(&p).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_file(&p);
     }

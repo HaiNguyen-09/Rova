@@ -177,10 +177,7 @@ enum Menu {
     Captions,
     Audio,
     Equalizer,
-    Aspect,
-    AudioOnly,
     Ambient,
-    Annotations,
     /// Subtitles/CC > Options: how captions look
     CaptionOptions,
     CaptionPick(CapField),
@@ -236,10 +233,8 @@ pub struct PlayerView {
     pip_moved: bool,
     /// a window move was just requested; the system echoes it as a press
     pip_move_echo: bool,
-    /// the player's area, for placing annotations over the picture
+    /// the player's area, for placing end-screen cards over the picture
     area: Rc<Cell<Bounds<Pixels>>>,
-    /// the annotation under the pointer (shows a highlight's rollover text)
-    hover_annotation: Option<String>,
     /// whether the controls were showing at the last render (see `render`)
     controls_shown: bool,
     amb_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
@@ -283,7 +278,6 @@ impl PlayerView {
             pip_moved: false,
             pip_move_echo: false,
             area: Rc::new(Cell::new(Bounds::default())),
-            hover_annotation: None,
             controls_shown: true,
             amb_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
             drag_amb: None,
@@ -680,20 +674,19 @@ impl Render for PlayerView {
                 }
                 let prev_hover = this.hover_frac;
                 let prev_drag = this.drag_seek;
-                let mut changed = false;
-                if let Some(_) = this.drag_seek {
+                let mut changed = if let Some(_) = this.drag_seek {
                     let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
                     this.drag_seek = Some(f);
                     this.hover_frac = Some(f);
-                    changed = prev_drag.is_none_or(|p| (p - f).abs() >= 0.001);
+                    prev_drag.is_none_or(|p| (p - f).abs() >= 0.001)
                 } else if this.drag_vol {
                     let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
                     this.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
-                    changed = true;
+                    true
                 } else if let Some(idx) = this.drag_amb {
                     let f = Self::frac_in(this.amb_bounds[idx].get(), ev.position.x);
                     Self::apply_amb_slider(idx, f, &this.player, cx);
-                    changed = true;
+                    true
                 } else {
                     let sb = this.seek_bounds.get();
                     let near = ev.position.y >= sb.origin.y - px(12.) && ev.position.y <= sb.origin.y + sb.size.height + px(8.);
@@ -702,13 +695,14 @@ impl Render for PlayerView {
                     } else {
                         None
                     };
-                    changed = match (prev_hover, next_hover) {
+                    let moved = match (prev_hover, next_hover) {
                         (None, None) => false,
                         (Some(a), Some(b)) => (a - b).abs() >= 0.001,
                         _ => true,
                     };
                     this.hover_frac = next_hover;
-                }
+                    moved
+                };
                 if matches!(this.player.read(cx).keyboard_feedback(), Some(KeyboardFeedback::Seek(_))) {
                     this.player.update(cx, |p, cx| {
                         p.clear_keyboard_feedback();
@@ -1185,141 +1179,6 @@ impl Render for PlayerView {
 
 /// Items of the menu shown on right-clicking the video.
 impl PlayerView {
-    /// Archived annotations over the video picture (letterboxing left out).
-    fn render_annotations(
-        &mut self,
-        time: f64,
-        vsize: (f64, f64),
-        mode: aspect::Mode,
-        full_height: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        use crate::api::annotations::{Action, Kind};
-        if !store::settings_snapshot().annotations {
-            return None;
-        }
-        let list = self.player.read(cx).annotations.clone();
-        if list.is_empty() {
-            return None;
-        }
-        let area = self.area.get();
-        let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
-        // the picture inside the player, placed as the surface draws it (cropped or zoomed for the aspect mode)
-        let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
-        let (fsize, trim) = {
-            let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
-        };
-        let (region, fit) = aspect::resolve(mode, fsize, video, trim);
-        let layout = aspect::layout((aw, ah), fsize, region, fit);
-        let (ox, oy, pw, ph) = aspect::picture_region(fsize, video).in_frame(layout);
-        let hovered = self.hover_annotation.clone();
-        let rgba = |c: u32, a: f32| {
-            let mut c = rgb(c);
-            c.a = a.clamp(0.0, 1.0);
-            c
-        };
-        let mut layer = div().absolute().inset_0().overflow_hidden();
-        // measures the player so the next frame can place everything
-        let cell = self.area.clone();
-        layer = layer.child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full());
-        if pw <= 0.0 || ph <= 0.0 {
-            return Some(layer.into_any_element());
-        }
-        let (clip_x, clip_y, clip_w, clip_h) = if full_height {
-            region.in_frame(layout)
-        } else {
-            (0.0, 0.0, aw, ah)
-        };
-        let mut annotations = div()
-            .absolute()
-            .when(full_height, |d| d.left(px(clip_x)).top(px(clip_y)).w(px(clip_w)).h(px(clip_h)))
-            .when(!full_height, |d| d.inset_0())
-            .overflow_hidden();
-        for (i, a) in list.iter().enumerate() {
-            let shown = a.visible_at(time) || a.rollover_of.as_ref().is_some_and(|p| hovered.as_deref() == Some(p.as_str()));
-            if !shown {
-                continue;
-            }
-            let x = ox - clip_x + a.x / 100.0 * pw;
-            let y = oy - clip_y + a.y / 100.0 * ph;
-            let w = (a.w / 100.0 * pw).max(1.0);
-            let h = (a.h / 100.0 * ph).max(1.0);
-            let font = (a.text_size / 100.0 * ph).max(8.0);
-            let is_hovered = hovered.as_deref() == Some(a.id.as_str());
-            let mut el = div()
-                .id(("annotation", i))
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .overflow_hidden()
-                .px(px(pw * 0.008))
-                .py(px(ph * 0.008))
-                .text_size(px(font))
-                .line_height(px(font * 1.2))
-                .text_color(rgb(a.fg));
-            el = match a.kind {
-                Kind::Highlight => {
-                    // an outline that lights up under the pointer
-                    let c = if is_hovered { rgba(a.bg, 0.9) } else { rgba(0x85_7F85, a.bg_alpha.max(0.25)) };
-                    el.border(px(2.5)).border_color(c)
-                }
-                Kind::Note if a.rollover_of.is_some() => el,
-                Kind::Note => {
-                    let alpha = if is_hovered && a.action.is_some() { 0.9 } else { a.bg_alpha };
-                    el.bg(rgba(a.bg, alpha)).when(a.style == "speech" || a.style == "popup", |d| d.rounded(px(ph * 0.008)))
-                }
-            };
-            if !a.text.is_empty() {
-                el = el.child(a.text.clone());
-            }
-            // rollover text never takes the pointer away from its highlight
-            if a.rollover_of.is_none() {
-                let id = a.id.clone();
-                el = el.on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                    if *h {
-                        this.hover_annotation = Some(id.clone());
-                    } else if this.hover_annotation.as_deref() == Some(id.as_str()) {
-                        this.hover_annotation = None;
-                    }
-                    cx.notify();
-                }));
-            }
-            if let Some(action) = a.action.clone().filter(|_| a.rollover_of.is_none()) {
-                el = el
-                    .cursor_pointer()
-                    // keep the press from pausing or starting 2x playback underneath
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        match &action {
-                            Action::Seek(t) => {
-                                let t = *t;
-                                this.player.update(cx, |p, _| p.seek_to(t));
-                            }
-                            Action::YouTube(url) => {
-                                if let Some(route) = crate::ui::app::route_from_link(url) {
-                                    crate::ui::app::navigate(route, window, cx);
-                                } else {
-                                    let _ = open::that_detached(url);
-                                }
-                            }
-                            Action::Web(url) => {
-                                this.player.update(cx, |p, cx| p.set_paused(true, cx));
-                                let _ = open::that_detached(url);
-                            }
-                        }
-                        this.poke(cx);
-                    }));
-            }
-            annotations = annotations.child(el);
-        }
-        Some(layer.child(annotations).into_any_element())
-    }
-
     /// YouTube end-screen cards over the video picture (#334).
     fn render_endscreen(
         &self,
@@ -2982,19 +2841,6 @@ impl PlayerView {
                             })),
                     );
             }
-            Menu::AudioOnly | Menu::Annotations => {
-                let cur = pl.audio_only;
-                top_header = Some(header("Audio only (background)", Menu::Main, cx).flex_none().into_any_element());
-                for (on, label) in [(false, "Off"), (true, "On")] {
-                    body = body.child(row(SharedString::from(format!("onoff-{on}")), None, translate(label).into(), None, cur == on).on_click(cx.listener(move |t, _, _, cx| {
-                        t.menu = None;
-                        if on != cur {
-                            t.player.update(cx, |p, cx| p.set_audio_only(on, cx));
-                        }
-                        cx.notify();
-                    })));
-                }
-            }
             Menu::CaptionOptions => {
                 use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
                 let s = store::settings_snapshot();
@@ -3082,16 +2928,6 @@ impl PlayerView {
                         // back to the list, like youtube.com, to change something else
                         t.menu = Some(Menu::CaptionOptions);
                         cx.notify();
-                    })));
-                }
-            }
-            Menu::Aspect => {
-                let cur = store::settings_snapshot().aspect_mode.clone();
-                top_header = Some(header("Aspect ratio", Menu::Main, cx).flex_none().into_any_element());
-                for &(value, label) in aspect::MODES {
-                    body = body.child(row(SharedString::from(format!("ar-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
-                        t.menu = None;
-                        set_aspect_mode(value, cx);
                     })));
                 }
             }

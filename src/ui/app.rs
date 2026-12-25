@@ -66,7 +66,6 @@ pub struct UiState {
 }
 impl Global for UiState {}
 
-const COLLAPSED_SIDEBAR_WIDTH: f32 = 88.0;
 /// youtube.com's menu breakpoints: narrower than the first, the menu shrinks to the rail;
 /// narrower than the second it is hidden. Either way the menu button then slides the
 /// full menu over the page, as it does on watch pages.
@@ -280,14 +279,6 @@ pub fn return_from_pip(pip_player: Entity<Player>, video_id: String, window: &mu
 pub fn go_back(window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.back(window, cx));
-    }
-}
-
-/// Leaves the watch page while keeping playback (mini player).
-pub fn go_back_keep_playing(window: &mut Window, cx: &mut App) {
-    exit_fullscreen(window, cx);
-    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| a.leave_to_mini_player(window, cx));
     }
 }
 
@@ -1002,9 +993,6 @@ pub struct AppView {
     preview_view: Entity<crate::player::preview::PreviewView>,
     /// bounded cache for every thumbnail and avatar in this window
     images: Entity<crate::ui::image_cache::LruImageCache>,
-    /// the playing video as the shell shows it (mini player title), so the shell
-    /// re-renders only when that changes, never for a video frame
-    shown_video: Option<(String, String, String)>,
     /// sidebar lists read from the database, refreshed when `store::generation` moves
     sidebar_cache: Option<SidebarData>,
     bounds_save_task: Option<Task<()>>,
@@ -1373,7 +1361,6 @@ impl AppView {
             player_observer,
             preview_view,
             images,
-            shown_video: None,
             sidebar_cache: None,
             bounds_save_task: None,
             dialog: None,
@@ -2030,70 +2017,6 @@ impl AppView {
             MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
         ];
         open_menu(pos, items, window, cx);
-    }
-
-    fn account_button(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let p = pal(cx);
-        if crate::incognito::active() {
-            return div()
-                .id("account-incognito")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size_9()
-                .ml_2()
-                .rounded_full()
-                .bg(p.chip)
-                .border_1()
-                .border_color(p.border)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.hover))
-                .child(icon("incognito").size_5().text_color(p.text))
-                .on_click(|ev, window, cx| Self::open_incognito_menu(ev.position(), window, cx))
-                .into_any_element();
-        }
-        if !crate::api::auth::signed_in() {
-            return div()
-                .id("sign-in")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .h_9()
-                .when(compact, |d| d.w_9())
-                .when(!compact, |d| d.px_3())
-                .ml_2()
-                .rounded_full()
-                .border_1()
-                .border_color(p.border)
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.link)
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.hover))
-                .child(icon("circle-user").size_5().text_color(p.link))
-                .when(!compact, |d| d.child(t("Sign in")))
-                .when(compact, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Sign in")).build(window, cx)))
-                .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
-                .into_any_element();
-        }
-        let acc = crate::api::auth::account().unwrap_or_default();
-        div()
-            .id("account")
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size_10()
-            .ml_1()
-            .rounded_full()
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.hover))
-            .child(crate::ui::avatar(acc.avatar.as_deref(), px(30.), &acc.name, cx))
-            .on_click(move |ev, window, cx| Self::open_signed_in_menu(acc.clone(), ev.position(), window, cx))
-            .into_any_element()
     }
 
     pub fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
@@ -3898,7 +3821,7 @@ impl AppView {
     }
 
     /// The full menu, or the compact rail of the main destinations.
-    fn render_sidebar(&mut self, full: bool, in_drawer: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&mut self, full: bool, in_drawer: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let route = self.route.clone();
         let s = store::settings_snapshot();
@@ -4498,7 +4421,7 @@ impl AppView {
         }
         let p = pal(cx);
         let opening = self.drawer_open;
-        let side = self.render_sidebar(true, true, window, cx);
+        let side = self.render_sidebar(true, true, cx);
         let scrim = div()
             .id("drawer-scrim")
             .absolute()
@@ -5105,7 +5028,6 @@ impl Render for AppView {
             ui.drawer_open = drawer_open;
             ui.header_inset = header_inset;
         }
-        let full_sidebar_docked = !fullscreen && !is_watch && vp.width >= px(RAIL_BELOW) && ui.sidebar_open;
         let mut root = div()
             .image_cache(self.images.clone())
             .id("app-root")
@@ -5201,7 +5123,7 @@ impl Render for AppView {
                 // on watch pages and very narrow windows the menu is only the drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), false, window, cx))
+                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), false, cx))
             };
             let incognito_banner = crate::incognito::active().then(|| {
                 div()

@@ -904,7 +904,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
             }
             if !title.is_empty() {
                 let kind = tab_kind(tr, &title);
-                tabs.push(ChannelTab { title, kind, params, selected });
+                tabs.push(ChannelTab { title, kind, params });
             }
         }
     }
@@ -1017,16 +1017,6 @@ pub fn video_channel_info(video_id: &str) -> Result<Option<(String, String)>> {
         }
     }
     Ok(avatar.map(|a| (channel_id, a)))
-}
-
-/// Finds a channel by its exact display name: (channel id, avatar).
-pub fn channel_by_name(name: &str) -> Result<Option<(String, Option<String>)>> {
-    let page = search(name, &SearchFilter { kind: 2, ..Default::default() })?;
-    let want = name.trim().to_lowercase();
-    Ok(page.items.into_iter().find_map(|i| match i {
-        Item::Channel(c) if c.name.trim().to_lowercase() == want => Some((c.id, c.avatar)),
-        _ => None,
-    }))
 }
 
 /// Searches within a channel.
@@ -1488,7 +1478,6 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
     if let Some(pl) = results.pointer("/playlist/playlist") {
         let page = collect_items(pl.get("contents").unwrap_or(&Value::Null));
         w.playlist = Some(WatchPlaylist {
-            id: s(pl, "/playlistId").unwrap_or_default(),
             title: s(pl, "/title").unwrap_or_default(),
             items: page.items.into_iter().filter_map(|i| match i {
                 Item::Video(v) => Some(v),
@@ -1741,11 +1730,6 @@ fn parse_comments(r: &Value) -> CommentPage {
                 let toolbar = p.get("toolbar").cloned().unwrap_or(Value::Null);
                 let state_key = vm.get("toolbarStateKey").and_then(Value::as_str).unwrap_or_default();
                 let state = toolbar_states.get(state_key);
-                let hearted = state
-                    .and_then(|s| s.get("heartState"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.contains("HEARTED") && !s.contains("UNHEARTED"))
-                    .unwrap_or(false);
                 let liked = state.and_then(|s| s.get("likeState")).and_then(Value::as_str) == Some("TOOLBAR_LIKE_STATE_LIKED");
                 let surface = vm.get("toolbarSurfaceKey").and_then(Value::as_str).and_then(|key| toolbar_surfaces.get(key));
                 let actions = CommentActions {
@@ -1774,7 +1758,6 @@ fn parse_comments(r: &Value) -> CommentPage {
                     is_creator: author.get("isCreator").and_then(Value::as_bool).unwrap_or(false),
                     is_verified: author.get("isVerified").and_then(Value::as_bool).unwrap_or(false),
                     is_pinned: vm.get("pinnedText").is_some(),
-                    hearted,
                     actions,
                     emojis: comment_emojis(&props),
                     image: vm

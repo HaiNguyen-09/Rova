@@ -229,11 +229,6 @@ fn main() {
                 })
                 .detach();
             }
-            cx.on_app_quit(|cx| {
-                idle_inhibit::release(cx);
-                std::future::ready(())
-            })
-            .detach();
             cx.on_window_closed(|cx, id| {
                 ui::pip::window_closed(id, cx);
                 // the picture-in-picture window alone doesn't keep the app running
@@ -250,7 +245,8 @@ fn main() {
             .detach();
             cx.on_app_quit(|cx| {
                 flush_watch_history(cx);
-                async {}
+                idle_inhibit::release(cx);
+                std::future::ready(())
             })
             .detach();
         });

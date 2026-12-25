@@ -112,7 +112,6 @@ pub struct DescriptionLink {
 
 #[derive(Clone, Debug, Default)]
 pub struct WatchPlaylist {
-    pub id: String,
     pub title: String,
     pub items: Vec<VideoItem>,
 }
@@ -131,7 +130,6 @@ pub struct Comment {
     pub is_creator: bool,
     pub is_verified: bool,
     pub is_pinned: bool,
-    pub hearted: bool,
     /// Channel emojis in the text: (shortcut as written, e.g. ":_wave:", image URL)
     pub emojis: Vec<(String, String)>,
     /// GIF or sticker posted with the comment: (URL, width / height)
@@ -167,7 +165,6 @@ pub struct ChannelTab {
     /// URL ("featured", "videos", "shorts", "streams", "playlists", …)
     pub kind: String,
     pub params: Option<String>,
-    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -198,7 +195,6 @@ pub struct PlaylistPage {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamFormat {
-    pub itag: u32,
     pub url: String,
     pub mime: String,
     pub codecs: String,
@@ -280,12 +276,10 @@ pub struct EndScreenElement {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
-    pub id: String,
     pub title: String,
     pub author: String,
     pub channel_id: String,
     pub length_secs: u64,
-    pub view_count: Option<u64>,
     pub description: String,
     pub is_live: bool,
     pub hls_url: Option<String>,

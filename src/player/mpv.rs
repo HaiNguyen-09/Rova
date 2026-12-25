@@ -144,7 +144,6 @@ struct Fns {
     command_async: unsafe extern "C" fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int,
     observe_property: unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
-    wakeup: unsafe extern "C" fn(*mut mpv_handle),
     free: unsafe extern "C" fn(*mut c_void),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     rc_create: unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut mpv_render_param) -> c_int,
@@ -258,7 +257,6 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
                         command_async: sym!("mpv_command_async"),
                         observe_property: sym!("mpv_observe_property"),
                         wait_event: sym!("mpv_wait_event"),
-                        wakeup: sym!("mpv_wakeup"),
                         free: sym!("mpv_free"),
                         error_string: sym!("mpv_error_string"),
                         rc_create: sym!("mpv_render_context_create"),
@@ -422,7 +420,6 @@ pub enum MpvEvent {
 pub enum PropValue {
     Double(f64),
     Flag(bool),
-    Str(String),
     Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
 }
 
@@ -602,10 +599,6 @@ impl Mpv {
                                         MPV_FORMAT_DOUBLE => Some(PropValue::Double(*(p.data as *const f64))),
                                         MPV_FORMAT_FLAG => Some(PropValue::Flag(*(p.data as *const c_int) != 0)),
                                         MPV_FORMAT_NODE => (&*p.data.cast::<Node>()).cache_state(),
-                                        MPV_FORMAT_STRING => {
-                                            let s = *(p.data as *const *const c_char);
-                                            (!s.is_null()).then(|| PropValue::Str(CStr::from_ptr(s).to_string_lossy().into_owned()))
-                                        }
                                         _ => None,
                                     }
                                 };

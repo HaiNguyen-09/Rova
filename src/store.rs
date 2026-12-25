@@ -156,8 +156,6 @@ pub struct Settings {
     pub original_audio: bool,
     /// play a muted preview when the pointer rests on a thumbnail
     pub hover_preview: bool,
-    /// show archived annotations (notes and links YouTube removed in 2019)
-    pub annotations: bool,
     /// crop or zoom of the picture, a value of `player::aspect::MODES` ("original", "auto", "21:9"...)
     pub aspect_mode: String,
     pub video_borderless: bool,
@@ -235,7 +233,6 @@ impl Default for Settings {
             sb_actions: sb,
             sb_min_duration: 0.0,
             sb_notify: true,
-            annotations: false,
             aspect_mode: "original".into(),
             video_borderless: false,
             always_scrollbars: false,
@@ -440,7 +437,6 @@ fn normalize_settings(s: &mut Settings) {
             s.download_dir_chosen = true;
         }
     }
-    s.annotations = false;
     s.ambilight_blur = s.ambilight_blur.min(100);
     s.ambilight_spread = s.ambilight_spread.min(800);
     s.ambilight_fade = s.ambilight_fade.min(50);
@@ -469,7 +465,6 @@ pub(crate) fn history_recording_revision() -> Option<u64> {
 }
 
 enum PersistJob {
-    Settings(Arc<Settings>),
     Kv(String, String),
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -479,25 +474,8 @@ fn persist_worker() -> &'static Mutex<std::sync::mpsc::Sender<PersistJob>> {
     WORKER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<PersistJob>();
         let _ = std::thread::Builder::new().name("settings-writer".into()).spawn(move || {
-            let mut backlog = std::collections::VecDeque::new();
-            loop {
-                let first = match backlog.pop_front() {
-                    Some(job) => job,
-                    None => match rx.recv() {
-                        Ok(job) => job,
-                        Err(_) => break,
-                    },
-                };
-                match first {
-                    PersistJob::Settings(mut latest) => {
-                        while let Ok(next) = rx.try_recv() {
-                            match next {
-                                PersistJob::Settings(newer) => latest = newer,
-                                other => backlog.push_back(other),
-                            }
-                        }
-                        let _ = save_setting_json("settings", &*latest);
-                    }
+            while let Ok(job) = rx.recv() {
+                match job {
                     PersistJob::Kv(key, value) => {
                         let _ = save_setting_json(&key, &value);
                     }
@@ -589,6 +567,7 @@ fn make_private(_dir: &std::path::Path) {}
 /// The "Data" folder next to the executable, when a `portable.txt` sits beside it.
 /// (The release zip's `streamtube.portable` only tells the updater how the app
 /// was installed; it doesn't move the profile.)
+#[cfg(not(test))]
 pub fn portable_data_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -610,37 +589,40 @@ pub fn data_dir() -> PathBuf {
         {
             let d = std::env::temp_dir().join(format!("streamtube-test-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&d);
-            return d;
+            d
         }
-        // portable mode (#371): with a portable.txt next to the executable, everything
-        // stays in a "Data" folder beside it, so the folder can move between drives
-        // and computers
-        if let Some(d) = portable_data_dir() {
-            let _ = std::fs::create_dir_all(&d);
-            return d;
-        }
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join("StreamTube");
-        // carry over data from the app's previous name
-        let old = base.join("Ferrotube");
-        if !d.exists() && old.exists() {
-            let _ = std::fs::rename(&old, &d);
-        }
-        let _ = std::fs::create_dir_all(&d);
-        make_private(&d);
-        // A -wal/-shm left without its database belongs to some other copy of it;
-        // SQLite would replay it onto whatever database is put there next and
-        // damage it, so drop it before anything opens the database.
-        if !d.join("streamtube.db").exists() {
-            let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
-            let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
-        }
-        if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
+        #[cfg(not(test))]
+        {
+            // portable mode (#371): with a portable.txt next to the executable, everything
+            // stays in a "Data" folder beside it, so the folder can move between drives
+            // and computers
+            if let Some(d) = portable_data_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                return d;
             }
+            let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+            let d = base.join("StreamTube");
+            // carry over data from the app's previous name
+            let old = base.join("Ferrotube");
+            if !d.exists() && old.exists() {
+                let _ = std::fs::rename(&old, &d);
+            }
+            let _ = std::fs::create_dir_all(&d);
+            make_private(&d);
+            // A -wal/-shm left without its database belongs to some other copy of it;
+            // SQLite would replay it onto whatever database is put there next and
+            // damage it, so drop it before anything opens the database.
+            if !d.join("streamtube.db").exists() {
+                let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
+                let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
+            }
+            if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
+                for ext in ["", "-wal", "-shm"] {
+                    let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
+                }
+            }
+            d
         }
-        d
     })
     .clone()
 }
@@ -1211,6 +1193,7 @@ pub fn progress_map() -> HashMap<String, (f64, f64)> {
 
 /// A video counts as watched once 90% of its length has played. A video with
 /// no known length (a live stream, or metadata that never arrived) never does.
+#[cfg(test)]
 pub fn is_watched(progress: f64, duration: f64) -> bool {
     duration.is_finite() && duration > 0.0 && progress.is_finite() && progress >= duration * 0.9
 }
@@ -1848,6 +1831,7 @@ pub fn channel_speed(channel_id: &str) -> Option<f64> {
         .flatten()
 }
 
+#[cfg(test)]
 pub fn set_channel_speed(channel_id: &str, speed: f64) {
     if crate::incognito::active() {
         return;

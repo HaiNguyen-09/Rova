@@ -162,8 +162,6 @@ pub fn dearrow_thumbnail_url(video_id: &str, time: f64) -> String {
 pub struct Votes {
     pub likes: u64,
     pub dislikes: u64,
-    pub views: u64,
-    pub rating: f64,
 }
 
 pub fn ryd_votes(video_id: &str) -> Result<Votes> {
@@ -175,10 +173,8 @@ pub fn ryd_votes(video_id: &str) -> Result<Votes> {
         anyhow::bail!("Return YouTube Dislike has no counts for this video yet");
     }
     Ok(Votes {
-        likes: v.get("likes").and_then(Value::as_u64).unwrap_or(0),
-        dislikes: v.get("dislikes").and_then(Value::as_u64).unwrap_or(0),
-        views: v.get("viewCount").and_then(Value::as_u64).unwrap_or(0),
-        rating: v.get("rating").and_then(Value::as_f64).unwrap_or(0.0),
+        likes: count("likes"),
+        dislikes: count("dislikes"),
     })
 }
 

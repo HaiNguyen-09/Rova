@@ -1,4 +1,3 @@
-pub mod annotations;
 pub mod auth;
 pub mod history;
 pub mod http;

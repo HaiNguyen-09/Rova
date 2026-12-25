@@ -168,10 +168,6 @@ pub(super) fn local_hls_for(owner: u64, url: &str, max_height: u32, audio: Optio
     playback_hls_for(owner, url, max_height, audio, false)
 }
 
-pub(super) fn playback_hls(url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool) -> String {
-    playback_hls_for(0, url, max_height, audio, prefer_avc)
-}
-
 pub(super) fn playback_hls_for(owner: u64, url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool) -> String {
     let Some(p) = proxy() else { return url.to_string() };
     let id = register(p, url, None, HLS, owner);

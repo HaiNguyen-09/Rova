@@ -61,11 +61,25 @@ impl VideoCodec {
 
 const DEFAULT_RESOLUTIONS: &[u32] = &[2160, 1440, 1080, 720, 480, 360];
 
+fn pick_default_res(resolutions: &[u32], preferred: u32) -> u32 {
+    if resolutions.contains(&preferred) {
+        return preferred;
+    }
+    resolutions
+        .iter()
+        .copied()
+        .find(|&h| h <= preferred)
+        .or_else(|| resolutions.first().copied())
+        .unwrap_or(1080)
+}
+
 pub struct DownloadMenu {
     video: VideoItem,
     pos: Point<Pixels>,
     view: View,
     codec: VideoCodec,
+    selected_res: u32,
+    user_picked_res: bool,
     resolutions: Vec<u32>,
     loading_res: bool,
     res_scroll: ScrollHandle,
@@ -92,12 +106,16 @@ pub fn open(pos: Point<Pixels>, video: VideoItem, window: &mut Window, cx: &mut 
     let resolutions = initial_res.unwrap_or_else(|| DEFAULT_RESOLUTIONS.to_vec());
     let vid = video.id.clone();
     let view = cx.new(|cx| {
-        let saved_codec = VideoCodec::from_key(&crate::store::settings_snapshot().download_codec);
+        let s = crate::store::settings_snapshot();
+        let saved_codec = VideoCodec::from_key(&s.download_codec);
+        let selected_res = pick_default_res(&resolutions, s.default_quality);
         let menu = DownloadMenu {
             video,
             pos,
             view: View::Main,
             codec: saved_codec,
+            selected_res,
+            user_picked_res: false,
             resolutions,
             loading_res,
             res_scroll: ScrollHandle::new(),
@@ -124,6 +142,10 @@ pub fn open(pos: Point<Pixels>, video: VideoItem, window: &mut Window, cx: &mut 
                     this.loading_res = false;
                     if let Some(h) = fetched {
                         this.resolutions = h;
+                        if !this.user_picked_res || !this.resolutions.contains(&this.selected_res) {
+                            let pref = crate::store::settings_snapshot().default_quality;
+                            this.selected_res = pick_default_res(&this.resolutions, pref);
+                        }
                     }
                     cx.notify();
                 });
@@ -270,6 +292,65 @@ impl Render for DownloadMenu {
                 // Show top 5 best resolutions initially (5 * 40px = 200px); scroll for the rest.
                 let res_max_h = (max_h - px(48.) - codec_max_h).clamp(px(40.), px(200.));
                 let codec_key = self.codec.key();
+                let selected_res = self.selected_res;
+                let video_for_start = self.video.clone();
+                let video_header = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h_12()
+                    .pr_3()
+                    .flex_none()
+                    .rounded_t_xl()
+                    .border_b_1()
+                    .border_color(divider)
+                    .child(
+                        div()
+                            .id("dlm-back")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pl_4()
+                            .pr_3()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded_tl_xl()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text)
+                            .hover(move |s| s.bg(hover))
+                            .child(icon("chevron-left").size_5().text_color(text))
+                            .child(translate("Video").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view = View::Main;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("dlm-start")
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(accent)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(white())
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .child(translate("Download"))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.set_global(OpenMenu(None));
+                                cx.set_global(crate::ui::app::MenuTag(None));
+                                let fmt = format!("v:{codec_key}:{selected_res}");
+                                crate::downloads::start(video_for_start.clone(), Some(fmt), cx);
+                                cx.refresh_windows();
+                            }),
+                    );
                 let res_list = div()
                     .id("dlm-res")
                     .flex()
@@ -280,7 +361,7 @@ impl Render for DownloadMenu {
                     .track_scroll(&self.res_scroll)
                     .py_1()
                     .children(self.resolutions.iter().copied().map(|h| {
-                        let video = self.video.clone();
+                        let active = self.selected_res == h;
                         let badge = if h >= 2160 {
                             Some("4K")
                         } else if h >= 1440 {
@@ -290,7 +371,6 @@ impl Render for DownloadMenu {
                         } else {
                             None
                         };
-                        let fmt = format!("v:{codec_key}:{h}");
                         div()
                             .id(SharedString::from(format!("dlm-r-{h}")))
                             .flex()
@@ -308,22 +388,31 @@ impl Render for DownloadMenu {
                             .hover(move |s| s.bg(hover))
                             .child(
                                 div()
+                                    .w_5()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(active, |d| d.child(icon("check").size_4().text_color(accent))),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .flex_1()
                                     .min_w_0()
+                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                     .child(format!("{h}p"))
                                     .when_some(badge, |d, b| {
                                         d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(accent).child(b))
                                     }),
                             )
-                            .on_click(move |_, _, cx| {
-                                cx.set_global(OpenMenu(None));
-                                cx.set_global(crate::ui::app::MenuTag(None));
-                                crate::downloads::start(video.clone(), Some(fmt.clone()), cx);
-                                cx.refresh_windows();
-                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_res = h;
+                                this.user_picked_res = true;
+                                cx.notify();
+                            }))
                     }));
                 let res_show_sb = self.res_hovered && self.res_scroll.max_offset().y > px(0.);
                 let res_wrap = div()
@@ -425,7 +514,7 @@ impl Render for DownloadMenu {
                     });
 
                 container
-                    .child(header("Video", View::Main, cx))
+                    .child(video_header)
                     .child(res_wrap)
                     .child(codec_wrap)
                     .into_any_element()

@@ -35,7 +35,6 @@ pub struct Pal {
     pub chip: Hsla,
     pub chip_active_bg: Hsla,
     pub chip_active_fg: Hsla,
-    pub overlay: Hsla,
     /// youtube.com's green for the "Members only" label
     pub members: Hsla,
 }
@@ -66,7 +65,6 @@ impl Pal {
                 chip: rgb(0x272727).into(),
                 chip_active_bg: rgb(0xf1f1f1).into(),
                 chip_active_fg: rgb(0x0f0f0f).into(),
-                overlay: hsla(0., 0., 0., 0.8),
                 members: rgb(0x2ba640).into(),
             }
         } else {
@@ -85,7 +83,6 @@ impl Pal {
                 chip: rgb(0xf2f2f2).into(),
                 chip_active_bg: rgb(0x0f0f0f).into(),
                 chip_active_fg: rgb(0xffffff).into(),
-                overlay: hsla(0., 0., 0., 0.8),
                 members: rgb(0x2ba640).into(),
             }
         }
@@ -792,10 +789,6 @@ pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
     toast(cx, crate::i18n::t("Copied to clipboard"));
 }
 
-/// Brand colors of the Stream Tube logo.
-pub const BRAND_PINK: u32 = 0xF0307E;
-pub const BRAND_VIOLET: u32 = 0x7A3CF5;
-
 /// The Rova app logo rendered from the crisp vector SVG with theme-aware tinting.
 pub fn logo(size: Pixels, cx: &App) -> Svg {
     let p = pal(cx);
@@ -804,17 +797,6 @@ pub fn logo(size: Pixels, cx: &App) -> Svg {
         .size(size)
         .text_color(if p.dark { rgb(0xffffff) } else { rgb(0x000000) })
         .flex_none()
-}
-
-/// "Rova" wordmark next to the logo.
-pub fn wordmark(cx: &App) -> Div {
-    let p = pal(cx);
-    div()
-        .flex()
-        .items_baseline()
-        .text_lg()
-        .font_weight(FontWeight::BOLD)
-        .child(div().text_color(p.text).child("Rova"))
 }
 
 #[cfg(test)]
