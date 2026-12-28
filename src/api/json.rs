@@ -182,15 +182,27 @@ mod avatar_tests {
     }
 }
 
-/// A thumbnail sized around 360p for recommendation / Up Next compact cards.
+/// A thumbnail sized around 360p for recommendation / Up Next / Playlist compact cards.
+/// Prefers true 16:9 thumbnails (skips 4:3 letterboxed `hqdefault` bars when a 16:9 variant exists).
 pub fn compact_thumb(v: &Value) -> Option<String> {
     let images = v.get("thumbnails").or_else(|| v.get("sources"))?.as_array()?;
-    images
+    let widescreen = images
         .iter()
-        .filter_map(|image| Some((image.get("width")?.as_u64()?, image.get("url")?.as_str()?)))
-        .filter(|(width, _)| (320..=640).contains(width))
-        .min_by_key(|(width, _)| width.abs_diff(480))
-        .map(|(_, url)| prefer_webp_thumb(&fix_url(url)))
+        .filter_map(|image| {
+            let w = image.get("width")?.as_u64()?;
+            let h = image.get("height")?.as_u64()?;
+            let url = image.get("url")?.as_str()?;
+            (h > 0 && w * 9 >= h * 14 && (320..=720).contains(&w)).then_some((w, url))
+        })
+        .min_by_key(|(width, _)| width.abs_diff(480));
+    let best = widescreen.or_else(|| {
+        images
+            .iter()
+            .filter_map(|image| Some((image.get("width")?.as_u64()?, image.get("url")?.as_str()?)))
+            .filter(|(width, _)| (320..=640).contains(width))
+            .min_by_key(|(width, _)| width.abs_diff(480))
+    })?;
+    Some(prefer_webp_thumb(&fix_url(best.1)))
 }
 
 pub fn small_thumb(v: &Value) -> Option<String> {

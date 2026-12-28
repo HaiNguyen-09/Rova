@@ -532,16 +532,20 @@ pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<Strin
 fn android_vr(video_id: &str) -> Result<StreamInfo> {
     let s = crate::store::settings_snapshot();
     let vd = visitor_data().unwrap_or_default();
+    let mut client = json!({
+        "clientName": "ANDROID_VR", "clientVersion": VR_VERSION,
+        "deviceMake": "Oculus", "deviceModel": "Quest 3",
+        "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L",
+        "gl": s.region, "visitorData": vd
+    });
+    if !s.disable_auto_translate {
+        client["hl"] = json!(s.language);
+    }
     let body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": { "client": {
-            "clientName": "ANDROID_VR", "clientVersion": VR_VERSION,
-            "deviceMake": "Oculus", "deviceModel": "Quest 3",
-            "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L",
-            "hl": s.language, "gl": s.region, "visitorData": vd
-        }}
+        "context": { "client": client }
     });
     let r = http::post_json(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -565,15 +569,19 @@ const ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android
 fn android(video_id: &str) -> Result<StreamInfo> {
     let s = crate::store::settings_snapshot();
     let vd = visitor_data().unwrap_or_default();
+    let mut client = json!({
+        "clientName": "ANDROID", "clientVersion": ANDROID_VERSION,
+        "androidSdkVersion": 30, "osName": "Android", "osVersion": "11",
+        "gl": s.region, "visitorData": vd
+    });
+    if !s.disable_auto_translate {
+        client["hl"] = json!(s.language);
+    }
     let body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": { "client": {
-            "clientName": "ANDROID", "clientVersion": ANDROID_VERSION,
-            "androidSdkVersion": 30, "osName": "Android", "osVersion": "11",
-            "hl": s.language, "gl": s.region, "visitorData": vd
-        }}
+        "context": { "client": client }
     });
     let r = http::post_json(
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -629,17 +637,21 @@ fn tv(video_id: &str) -> Result<StreamInfo> {
 /// history is reported to.
 pub(crate) fn tv_player_response(video_id: &str, token: Option<&str>, sts: Option<u64>) -> Result<Value> {
     let s = crate::store::settings_snapshot();
+    let mut client = json!({
+        "clientName": "TVHTML5", "clientVersion": TV5_VERSION,
+        "deviceMake": "Samsung", "deviceModel": "UKS9800",
+        "osName": "Tizen", "osVersion": "2.4.0",
+        "userAgent": TV5_UA,
+        "gl": s.region
+    });
+    if !s.disable_auto_translate {
+        client["hl"] = json!(s.language);
+    }
     let body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": { "client": {
-            "clientName": "TVHTML5", "clientVersion": TV5_VERSION,
-            "deviceMake": "Samsung", "deviceModel": "UKS9800",
-            "osName": "Tizen", "osVersion": "2.4.0",
-            "userAgent": TV5_UA,
-            "hl": s.language, "gl": s.region
-        }},
+        "context": { "client": client },
         "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": sts } }
     });
     let auth = token.map(|t| format!("Bearer {t}"));
@@ -951,16 +963,19 @@ fn parse_endscreen(r: &Value) -> Vec<EndScreenElement> {
 /// didn't include them (#334).
 pub fn fetch_endscreen(video_id: &str) -> Vec<EndScreenElement> {
     let s = crate::store::settings_snapshot();
+    let mut client = json!({
+        "clientName": "WEB",
+        "clientVersion": "2.20260101.00.00",
+        "gl": s.region,
+    });
+    if !s.disable_auto_translate {
+        client["hl"] = json!(s.language);
+    }
     let body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": { "client": {
-            "clientName": "WEB",
-            "clientVersion": "2.20260101.00.00",
-            "hl": s.language,
-            "gl": s.region,
-        }},
+        "context": { "client": client },
     });
     let headers = [
         ("User-Agent", crate::api::http::BROWSER_UA),

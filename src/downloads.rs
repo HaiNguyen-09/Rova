@@ -263,7 +263,46 @@ fn ffmpeg_path_missing(has_ffmpeg: bool) -> bool {
     !has_ffmpeg
 }
 
+static DOWNLOAD_PULSE_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const DOWNLOAD_PULSE_CYCLE_SECS: f32 = 1.6;
+
+/// Triggers a pulse animation on Download buttons until the user clicks or downloading starts.
+pub fn trigger_pulse() {
+    *DOWNLOAD_PULSE_AT.lock() = Some(std::time::Instant::now());
+}
+
+/// Stops the download button pulse (e.g., when the user clicks the Downloads button).
+pub fn clear_pulse() {
+    *DOWNLOAD_PULSE_AT.lock() = None;
+}
+
+/// True while a download job is still queued or has not started transferring bytes yet.
+pub fn has_pending_start(cx: &App) -> bool {
+    let Some(d) = cx.try_global::<Downloads>() else { return false };
+    d.jobs.lock().iter().any(|j| match j.status {
+        JobStatus::Queued => true,
+        JobStatus::Running => j.progress <= 0.001 && j.speed.is_empty(),
+        _ => false,
+    })
+}
+
+/// Returns `Some(0.0..=1.0)` while pulsing (until the user clicks Downloads or transfer starts).
+pub fn pulse_progress(window: &mut Window, pending: bool) -> Option<f32> {
+    if !crate::ui::animations_enabled() {
+        return None;
+    }
+    let started = (*DOWNLOAD_PULSE_AT.lock())?;
+    if !pending {
+        *DOWNLOAD_PULSE_AT.lock() = None;
+        return None;
+    }
+    let t = (started.elapsed().as_secs_f32() % DOWNLOAD_PULSE_CYCLE_SECS) / DOWNLOAD_PULSE_CYCLE_SECS;
+    window.on_next_frame(|window, _| window.refresh());
+    Some(t.clamp(0.0, 1.0))
+}
+
 fn enqueue_job(video: VideoItem, fmt: String, track: Option<CaptionTrack>, cx: &mut App) {
+    trigger_pulse();
     let d = cx.default_global::<Downloads>();
     d.next += 1;
     let job = Job {

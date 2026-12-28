@@ -141,7 +141,7 @@ pub fn ui_rem_size() -> Pixels {
     rem_size_for_scale(crate::store::settings_snapshot().ui_scale)
 }
 
-pub const APP_FONT: &str = "Google Sans";
+pub const APP_FONT: &str = "Figtree VN";
 
 /// Sentinel border_color (with zero border width and alpha 0) recognized by
 /// the DirectX11 renderer to paint a real GPU backdrop blur behind this quad.
@@ -266,6 +266,7 @@ pub struct Toast {
     pub action: Option<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
     /// further buttons after `action`
     pub extra: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
+    pub created_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -307,14 +308,16 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
     let t = cx.default_global::<Toasts>();
     t.next += 1;
     let id = t.next;
-    t.items.push(Toast { id, text: text.into(), action, extra: actions });
+    t.items.push(Toast { id, text: text.into(), action, extra: actions, created_at: std::time::Instant::now() });
     if t.items.len() > 4 {
         t.items.remove(0);
     }
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
-        let _ = cx.update(|cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(3800)).await;
+        cx.update(|cx| cx.refresh_windows());
+        cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+        cx.update(|cx| {
             cx.default_global::<Toasts>().items.retain(|x| x.id != id);
             cx.refresh_windows();
         });
@@ -324,9 +327,11 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
 
 // ───────────────────────── small builders ─────────────────────────
 
-/// Circular icon button (YouTube style).
+/// Circular icon button (YouTube style, with translucent hover/active matching the mini download / subscribe buttons).
 pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
+    let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+    let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
     div()
         .id(id.into())
         .flex()
@@ -337,8 +342,8 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
         .rounded_full()
         .cursor_pointer()
         .text_color(p.text)
-        .hover(move |s| s.bg(p.hover))
-        .active(move |s| s.bg(p.pressed()))
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .child(icon(name).text_color(p.text))
 }
 
@@ -787,6 +792,10 @@ pub fn copy_to_clipboard(text: String, cx: &mut App) {
 pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     toast(cx, crate::i18n::t("Copied to clipboard"));
+}
+
+pub fn animations_enabled() -> bool {
+    crate::store::settings_snapshot().animations
 }
 
 /// The Rova app logo rendered from the crisp vector SVG with theme-aware tinting.

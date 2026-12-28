@@ -33,6 +33,16 @@ pub fn page_scroll(id: &'static str, handle: &ScrollHandle) -> PageScroll {
         id,
         inner: div().id("page-scroll-content").absolute().inset_0().overflow_y_scroll().track_scroll(handle),
         handle: handle.clone(),
+        show_bar: true,
+    }
+}
+
+pub fn page_scroll_no_bar(id: &'static str, handle: &ScrollHandle) -> PageScroll {
+    PageScroll {
+        id,
+        inner: div().id("page-scroll-content").absolute().inset_0().overflow_y_scroll().track_scroll(handle),
+        handle: handle.clone(),
+        show_bar: false,
     }
 }
 
@@ -43,6 +53,7 @@ pub struct PageScroll {
     id: &'static str,
     inner: Stateful<Div>,
     handle: ScrollHandle,
+    show_bar: bool,
 }
 
 impl ParentElement for PageScroll {
@@ -53,8 +64,112 @@ impl ParentElement for PageScroll {
 
 impl RenderOnce for PageScroll {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        scroll_viewport(self.id, &self.handle, self.inner, window, cx)
+        if self.show_bar {
+            scroll_viewport(self.id, &self.handle, self.inner, window, cx).into_any_element()
+        } else {
+            scroll_viewport_no_bar(self.id, &self.handle, self.inner, window, cx).into_any_element()
+        }
     }
+}
+
+struct ScrollFadeState {
+    opacity: f32,
+    hovered: bool,
+    last: std::time::Instant,
+}
+
+thread_local! {
+    static SCROLL_FADES: std::cell::RefCell<std::collections::HashMap<&'static str, ScrollFadeState>> = Default::default();
+}
+
+/// Updates hover state for a scrollbar overlay and wakes the window to animate it.
+pub fn set_scroll_hover(id: &'static str, hovered: bool, window: &mut Window) {
+    let changed = SCROLL_FADES.with(|map| {
+        let mut map = map.borrow_mut();
+        let st = map.entry(id).or_insert(ScrollFadeState {
+            opacity: 0.0,
+            hovered: false,
+            last: std::time::Instant::now(),
+        });
+        if st.hovered == hovered {
+            return false;
+        }
+        st.hovered = hovered;
+        st.last = std::time::Instant::now();
+        true
+    });
+    if changed {
+        window.refresh();
+    }
+}
+
+/// Smoothly advances the scrollbar opacity toward 1.0 (hovered) or 0.0 (not hovered) over `duration_secs`.
+pub fn scroll_fade_opacity_with_duration(id: &'static str, duration_secs: f32, window: &mut Window) -> f32 {
+    if crate::store::settings_snapshot().always_scrollbars {
+        return 1.0;
+    }
+    let (opacity, needs_frame) = SCROLL_FADES.with(|map| {
+        let mut map = map.borrow_mut();
+        let st = map.entry(id).or_insert(ScrollFadeState {
+            opacity: 0.0,
+            hovered: false,
+            last: std::time::Instant::now(),
+        });
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(st.last).as_secs_f32().clamp(0.0, 0.1);
+        st.last = now;
+        let target = if st.hovered { 1.0 } else { 0.0 };
+        if !crate::ui::animations_enabled() {
+            st.opacity = target;
+        } else {
+            let step = dt / duration_secs.max(0.01);
+            if st.opacity < target {
+                st.opacity = (st.opacity + step).min(target);
+            } else if st.opacity > target {
+                st.opacity = (st.opacity - step).max(target);
+            }
+        }
+        (st.opacity, (st.opacity - target).abs() > 0.001)
+    });
+    if needs_frame {
+        window.on_next_frame(|window, _| window.refresh());
+    }
+    opacity
+}
+
+/// Overlay scrollbar element that smoothly fades in/out over 0.5s on hover.
+pub fn hover_scrollbar_overlay<H: ScrollbarHandle + Clone + 'static>(
+    id: &'static str,
+    handle: &H,
+    window: &mut Window,
+) -> Option<AnyElement> {
+    hover_scrollbar_overlay_with_duration(id, handle, 0.5, window)
+}
+
+/// Overlay scrollbar element that smoothly fades in/out over `duration_secs` on hover.
+pub fn hover_scrollbar_overlay_with_duration<H: ScrollbarHandle + Clone + 'static>(
+    id: &'static str,
+    handle: &H,
+    duration_secs: f32,
+    window: &mut Window,
+) -> Option<AnyElement> {
+    let op = scroll_fade_opacity_with_duration(id, duration_secs, window);
+    if op <= 0.001 {
+        return None;
+    }
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(op)
+            .child(
+                Scrollbar::vertical(handle)
+                    .id(SharedString::from(format!("{id}-sb")))
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Give virtual lists and regular scroll areas the same keyboard, glide and scrollbar behavior.
@@ -67,21 +182,38 @@ pub fn scroll_viewport<H: PageScrollHandle + Clone + 'static, E: IntoElement>(
 ) -> impl IntoElement + use<H, E> {
     let shared: Rc<dyn PageScrollHandle> = Rc::new(handle.clone());
     ACTIVE_PAGE.with(|a| *a.borrow_mut() = Some((id, shared.clone())));
-    let mode = if crate::store::settings_snapshot().always_scrollbars { ScrollbarMode::Always } else { ScrollbarMode::Hover };
     div()
         .id(id)
         .relative()
         .size_full()
         .overflow_hidden()
+        .on_hover(move |h: &bool, window, _| set_scroll_hover(id, *h, window))
         // Update the scroll position before the content reads it for this frame.
         .child(smooth_scroll(id, shared))
         .child(content)
         // Keep the scrollbar overlay in viewport coordinates as the content moves underneath it.
         .when(!window.is_inspector_picking(cx), |page| {
-            page.child(div().absolute().inset_0().child(
-                Scrollbar::vertical(handle).id("page-scrollbar").mode(mode).viewport_from_layout(),
-            ))
+            page.children(hover_scrollbar_overlay(id, handle, window))
         })
+}
+
+/// Same keyboard and glide scrolling as [`scroll_viewport`], without a visible scrollbar overlay.
+pub fn scroll_viewport_no_bar<H: PageScrollHandle + Clone + 'static, E: IntoElement>(
+    id: &'static str,
+    handle: &H,
+    content: E,
+    _window: &mut Window,
+    _cx: &mut App,
+) -> impl IntoElement + use<H, E> {
+    let shared: Rc<dyn PageScrollHandle> = Rc::new(handle.clone());
+    ACTIVE_PAGE.with(|a| *a.borrow_mut() = Some((id, shared.clone())));
+    div()
+        .id(id)
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(smooth_scroll(id, shared))
+        .child(content)
 }
 
 pub trait PageScrollHandle: ScrollbarHandle {
@@ -223,11 +355,26 @@ fn smooth_scroll(id: &'static str, handle: Rc<dyn PageScrollHandle>) -> impl Int
     .size_0()
 }
 
-/// A scroll area inside a page (queue, chat, chapters). gpui hands a wheel event
-/// to every scroll area under the pointer, so without this the page scrolls
-/// along with (or instead of) the list the pointer is over.
+/// A scroll area inside a page (queue, chat, chapters, popup lists) with a smooth
+/// 0.5s hover-fade scrollbar overlay. gpui hands a wheel event to every scroll area
+/// under the pointer, so stopping propagation keeps the outer page from scrolling too.
 pub fn nested_scroll(id: impl Into<ElementId>, list: impl IntoElement) -> Stateful<Div> {
     div().id(id).on_scroll(|_, _, cx| cx.stop_propagation()).child(list)
+}
+
+pub fn nested_scroll_with_bar<H: ScrollbarHandle + Clone + 'static>(
+    id: &'static str,
+    handle: &H,
+    list: impl IntoElement,
+    window: &mut Window,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_hover(move |h: &bool, window, _| set_scroll_hover(id, *h, window))
+        .child(list)
+        .children(hover_scrollbar_overlay(id, handle, window))
 }
 
 /// True when the scroll position is within `margin` of the bottom, or when the

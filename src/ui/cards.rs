@@ -5,7 +5,6 @@ use crate::api::types::*;
 use crate::store;
 use crate::ui::app::{MenuItem, Route, navigate, open_in_new_tab, open_menu};
 use crate::ui::widgets::has_text_selection;
-use gpui_kit::component::tooltip::Tooltip;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -128,6 +127,8 @@ fn badge(v: &VideoItem, cx: &App) -> Option<AnyElement> {
         (t("UPCOMING").into(), hsla(0., 0., 0., 0.8))
     } else if v.is_short && v.duration_text.is_none() {
         ("SHORTS".into(), hsla(0., 0., 0., 0.8))
+    } else if v.playlist_id.is_some() && v.duration_text.is_none() {
+        (t("Playlist").into(), hsla(0., 0., 0., 0.8))
     } else {
         (v.duration_text.clone()?, hsla(0., 0., 0., 0.8))
     };
@@ -168,18 +169,16 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
             d.child(
-                // a rectangle would stick out past the rounded bottom corners, so the bar
-                // stops short of them
                 div()
                     .absolute()
                     .bottom_0()
-                    .left(radius * 0.5)
-                    .right(radius * 0.5)
+                    .left_0()
+                    .right_0()
                     .h(px(4.))
-                    .rounded_full()
+                    .rounded_b(radius)
                     .overflow_hidden()
                     .bg(hsla(0., 0., 0.6, 0.6))
-                    .child(div().h_full().w(relative(pr)).rounded_full().bg(p.accent)),
+                    .child(div().h_full().w(relative(pr)).bg(p.accent)),
             )
         })
 }
@@ -355,6 +354,9 @@ fn hover_backdrop(cx: &App) -> impl IntoElement {
 fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     let v = v.clone();
+    let menu_id = id.clone();
+    let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+    let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
     div()
         .id(id)
         .flex()
@@ -366,12 +368,13 @@ fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App)
         .cursor_pointer()
         .invisible()
         .group_hover("card", |s| s.visible())
-        .hover(move |s| s.bg(p.hover))
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .child(icon("ellipsis-vertical").size_4().text_color(p.text))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            open_menu(ev.position(), menu_with(&v, &extra), window, cx);
+            crate::ui::app::open_menu_tagged(menu_id.clone(), ev.position(), menu_with(&v, &extra), window, cx);
         })
 }
 
@@ -396,7 +399,7 @@ fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
     div()
         .id("video-title")
         .text_ellipsis().line_clamp(2)
-        .tooltip(move |window, cx| Tooltip::new(full_title.clone()).max_w(px(420.)).build(window, cx))
+        .tooltip(crate::ui::app::text_tooltip_max_w(full_title.clone(), px(420.)))
         .child(gpui_kit::base::SelectableText::new(id, title))
 }
 
@@ -889,6 +892,7 @@ fn subscribe_button_styled(id: SharedString, c: &ChannelItem, subscribed: bool, 
     };
     let sub_hover = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
     let sub_active = if p.dark { hsla(0., 0., 0.56, 0.6) } else { hsla(0., 0., 0.78, 0.6) };
+    let menu_id = id.clone();
     div()
         .id(id)
         .flex()
@@ -921,7 +925,8 @@ fn subscribe_button_styled(id: SharedString, c: &ChannelItem, subscribed: bool, 
             }
             if store::is_subscribed(&c.id) {
                 let c = c.clone();
-                open_menu(
+                crate::ui::app::open_menu_tagged(
+                    menu_id.clone(),
                     ev.position(),
                     vec![MenuItem::new("user-minus", t("Unsubscribe"), move |_, cx| set_subscribed(&c, false, cx))],
                     window,
@@ -1030,7 +1035,7 @@ pub fn playlist_thumb(thumb: Option<String>, count: Option<String>, w: Pixels, h
                         .text_xs()
                         .text_color(white())
                         .child(icon("list-video").size_3().text_color(white()))
-                        .child(count.unwrap_or_default()),
+                        .child(count.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t("Playlist").to_string())),
                 ),
         )
 }

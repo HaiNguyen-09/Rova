@@ -5,13 +5,19 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 200;
 pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(150, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (240, "Large")];
+pub const DEFAULT_QUEUE_PANEL_HEIGHT: f32 = 400.0;
+pub const MAX_QUEUE_PANEL_HEIGHT: f32 = 1040.0;
+
+fn default_queue_panel_height() -> f32 {
+    DEFAULT_QUEUE_PANEL_HEIGHT
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -106,6 +112,8 @@ pub struct Settings {
     // appearance / player customization
     pub ui_scale: f32,
     pub sidebar_blur: bool,
+    #[serde(default = "default_true")]
+    pub animations: bool,
     pub density: String,
     pub thumb_radius: f32,
     pub caption_size: u32,
@@ -154,6 +162,13 @@ pub struct Settings {
     pub controls_shade: String,
     pub double_click_fullscreen: bool,
     pub original_audio: bool,
+    pub disable_auto_translate: bool,
+    pub discord_rpc: bool,
+    pub discord_app_id: String,
+    #[serde(default)]
+    pub dev_mode: bool,
+    #[serde(default = "default_queue_panel_height")]
+    pub queue_panel_height: f32,
     /// play a muted preview when the pointer rests on a thumbnail
     pub hover_preview: bool,
     /// crop or zoom of the picture, a value of `player::aspect::MODES` ("original", "auto", "21:9"...)
@@ -182,6 +197,10 @@ fn default_download_codec() -> String {
     "h264".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let mut sb = HashMap::new();
@@ -194,7 +213,7 @@ impl Default for Settings {
             sb.insert(c.to_string(), a.to_string());
         }
         Self {
-            theme: "dark".into(),
+            theme: "system".into(),
             app_language: AppLanguage::default(),
             accent: 0xff0033,
             start_page: "home".into(),
@@ -277,6 +296,7 @@ impl Default for Settings {
             external_player: String::new(),
             ui_scale: 1.0,
             sidebar_blur: true,
+            animations: true,
             density: "default".into(),
             thumb_radius: 12.0,
             caption_size: 40,
@@ -314,6 +334,11 @@ impl Default for Settings {
             controls_shade: "default".into(),
             double_click_fullscreen: true,
             original_audio: true,
+            disable_auto_translate: false,
+            discord_rpc: false,
+            discord_app_id: String::new(),
+            dev_mode: false,
+            queue_panel_height: DEFAULT_QUEUE_PANEL_HEIGHT,
             hover_preview: true,
         }
     }
@@ -412,6 +437,10 @@ fn normalize_settings(s: &mut Settings) {
     if !UP_NEXT_THUMBNAIL_SIZES.iter().any(|&(width, _)| width == s.up_next_thumbnail_width) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
     }
+    if s.queue_panel_height <= 0.0 {
+        s.queue_panel_height = DEFAULT_QUEUE_PANEL_HEIGHT;
+    }
+    s.queue_panel_height = s.queue_panel_height.clamp(DEFAULT_QUEUE_PANEL_HEIGHT, MAX_QUEUE_PANEL_HEIGHT);
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];
     if s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
         s.default_quality = LADDER.iter().copied().filter(|l| *l <= s.default_quality.max(144)).max().unwrap_or(1080);
@@ -438,7 +467,7 @@ fn normalize_settings(s: &mut Settings) {
         }
     }
     s.ambilight_blur = s.ambilight_blur.min(100);
-    s.ambilight_spread = s.ambilight_spread.min(800);
+    s.ambilight_spread = s.ambilight_spread.min(1000);
     s.ambilight_fade = s.ambilight_fade.min(50);
     s.ambilight_opacity = s.ambilight_opacity.clamp(20, 100);
     if !matches!(s.ambilight_layouts.as_str(), "all" | "default" | "theater") {
@@ -1196,17 +1225,6 @@ pub fn progress_map() -> HashMap<String, (f64, f64)> {
 #[cfg(test)]
 pub fn is_watched(progress: f64, duration: f64) -> bool {
     duration.is_finite() && duration > 0.0 && progress.is_finite() && progress >= duration * 0.9
-}
-
-/// IDs of watched videos, for "Remove watched" in the queue. Reading the
-/// history table can take a moment, so callers do this off the UI thread.
-pub fn watched_ids() -> HashSet<String> {
-    let pk = current_profile_key();
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT video_id FROM history WHERE profile_key=?1 AND duration > 0 AND progress >= duration * 0.9")
-        .unwrap();
-    st.query_map([pk], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok).collect()
 }
 
 pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {

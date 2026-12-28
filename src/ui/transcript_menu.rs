@@ -191,6 +191,7 @@ impl Render for TrackMenu {
                     .child(t("No results found")),
             );
         }
+        let list = crate::ui::widgets::nested_scroll_with_bar("caption-languages-wrap", &self.scroll, list, window);
         panel.child(list)
     }
 }

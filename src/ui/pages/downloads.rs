@@ -7,16 +7,37 @@ use crate::ui::*;
 
 pub struct DownloadsPage {
     scroll: ScrollHandle,
+    removing: std::collections::HashMap<u64, (std::time::Instant, bool)>,
 }
 
 impl DownloadsPage {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        Self { scroll: ScrollHandle::new() }
+        Self {
+            scroll: ScrollHandle::new(),
+            removing: std::collections::HashMap::new(),
+        }
     }
 }
 
 impl Render for DownloadsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let done_remove: Vec<(u64, bool)> = self
+            .removing
+            .iter()
+            .filter(|(_, (at, _))| at.elapsed() >= std::time::Duration::from_millis(420))
+            .map(|(id, (_, del))| (*id, *del))
+            .collect();
+        for (id, del) in done_remove {
+            self.removing.remove(&id);
+            if del {
+                crate::downloads::delete_file(id, cx);
+            } else {
+                crate::downloads::remove(id, cx);
+            }
+        }
+        if !self.removing.is_empty() {
+            window.on_next_frame(|window, _| window.refresh());
+        }
         let p = pal(cx);
         // read, not `default_global` (that counts as a change and redrew the
         // window on every frame while this page was open)
@@ -52,14 +73,13 @@ impl Render for DownloadsPage {
             let running = matches!(j.status, JobStatus::Running | JobStatus::Queued);
             let paused = j.status == JobStatus::Paused;
             let in_progress = running || paused;
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .p_3()
-                    .rounded_xl()
-                    .bg(p.surface)
+            let row = div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .p_3()
+                .rounded_xl()
+                .bg(p.surface)
                     .child(
                         div()
                             .id(SharedString::from(format!("dlt-{id}")))
@@ -103,10 +123,37 @@ impl Render for DownloadsPage {
                         let p2 = path.clone();
                         d.child(pill(SharedString::from(format!("dlo-{id}")), Some("play"), "Open", cx).on_click(move |_, _, cx| crate::downloads::open_file(&path, cx)))
                             .child(icon_button(SharedString::from(format!("dlf-{id}")), "folder-open", cx).tooltip(crate::ui::app::sidebar_tooltip("Show in folder", None)).on_click(move |_, _, cx| crate::ui::app::reveal_in_folder(&p2, cx)))
-                            .child(icon_button(SharedString::from(format!("dld-{id}")), "trash-2", cx).tooltip(crate::ui::app::sidebar_tooltip("Delete file", None)).on_click(move |_, _, cx| crate::downloads::delete_file(id, cx)))
+                            .child(icon_button(SharedString::from(format!("dld-{id}")), "trash-2", cx).tooltip(crate::ui::app::sidebar_tooltip("Delete file", None)).on_click(cx.listener(move |this, _, _, cx| {
+                                if !crate::ui::animations_enabled() {
+                                    crate::downloads::delete_file(id, cx);
+                                } else {
+                                    this.removing.entry(id).or_insert((std::time::Instant::now(), true));
+                                    cx.notify();
+                                }
+                            })))
                     })
-                    .when(!in_progress, |d| d.child(icon_button(SharedString::from(format!("dlr-{id}")), "x", cx).tooltip(crate::ui::app::sidebar_tooltip("Remove from list", None)).on_click(move |_, _, cx| crate::downloads::remove(id, cx)))),
-            );
+                    .when(!in_progress, |d| d.child(icon_button(SharedString::from(format!("dlr-{id}")), "x", cx).tooltip(crate::ui::app::sidebar_tooltip("Remove from list", None)).on_click(cx.listener(move |this, _, _, cx| {
+                        if !crate::ui::animations_enabled() {
+                            crate::downloads::remove(id, cx);
+                        } else {
+                            this.removing.entry(id).or_insert((std::time::Instant::now(), false));
+                            cx.notify();
+                        }
+                    }))));
+            if let Some((started, _)) = self.removing.get(&id) {
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                if ms < 220.0 {
+                    let t1: f32 = (ms / 220.0).clamp(0.0, 1.0);
+                    let e1 = 1.0 - (1.0 - t1).powi(3);
+                    list = list.child(div().overflow_hidden().child(row.ml(px(-40.0 * e1)).opacity(1.0 - e1)));
+                } else {
+                    let t2: f32 = ((ms - 220.0) / 200.0).clamp(0.0, 1.0);
+                    let e2 = 1.0 - (1.0 - t2).powi(3);
+                    list = list.child(div().h(px(114.0 * (1.0 - e2))).overflow_hidden().opacity(0.));
+                }
+            } else {
+                list = list.child(row);
+            }
         }
         if jobs.is_empty() {
             list = list.child(empty_state("download", "No downloads yet", "", cx));
@@ -130,7 +177,21 @@ impl Render for DownloadsPage {
                                     .flex()
                                     .gap_2()
                                     .when(jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued | JobStatus::Paused)), |d| {
-                                        d.child(pill("dl-clear", Some("list-x"), "Clear list", cx).on_click(|_, _, cx| crate::downloads::clear_history(cx)))
+                                        d.child(pill("dl-clear", Some("list-x"), "Clear list", cx).on_click(cx.listener(|this, _, _, cx| {
+                                            if !crate::ui::animations_enabled() {
+                                                crate::downloads::clear_history(cx);
+                                            } else {
+                                                let now = std::time::Instant::now();
+                                                if let Some(g) = cx.try_global::<Downloads>() {
+                                                    for j in g.jobs.lock().iter() {
+                                                        if !matches!(j.status, JobStatus::Running | JobStatus::Queued | JobStatus::Paused) {
+                                                            this.removing.entry(j.id).or_insert((now, false));
+                                                        }
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }
+                                        })))
                                     })
                                     .child(pill("dl-change", Some("folder-cog"), "Change folder", cx).on_click(|_, _, cx| {
                                         let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(t("Save downloads here").into()) });

@@ -204,7 +204,6 @@ pub struct PlayerView {
     /// shown in the picture-in-picture window
     pub pip: bool,
     show_remaining: bool,
-    menu_hovered: bool,
     menu_scroll: ScrollHandle,
     show_until: Instant,
     hovering: bool,
@@ -222,6 +221,13 @@ pub struct PlayerView {
     /// pointer on the volume button/slider: in the narrow (Shorts) frame the slider
     /// only slides out then, like YouTube's
     vol_hover: bool,
+    vol_anim: f32,
+    vol_anim_at: Instant,
+    prev_anim: f32,
+    prev_anim_at: Instant,
+    seek_anim: Option<(f64, f64, Instant)>,
+    last_seek_serial: u64,
+    last_shown_time: f64,
     last_click: Option<Instant>,
     /// left button held on the video; after a moment it plays at 2x
     press: Option<Instant>,
@@ -257,7 +263,6 @@ impl PlayerView {
             mini,
             pip: false,
             show_remaining: false,
-            menu_hovered: false,
             menu_scroll: ScrollHandle::new(),
             show_until: Instant::now(),
             hovering: false,
@@ -271,6 +276,13 @@ impl PlayerView {
             zone_seek: None,
             drag_vol: false,
             vol_hover: false,
+            vol_anim: 0.0,
+            vol_anim_at: Instant::now(),
+            prev_anim: 0.0,
+            prev_anim_at: Instant::now(),
+            seek_anim: None,
+            last_seek_serial: 0,
+            last_shown_time: 0.0,
             last_click: None,
             press: None,
             press_boosted: false,
@@ -381,7 +393,6 @@ impl PlayerView {
         if self.menu.take().is_none() {
             return false;
         }
-        self.menu_hovered = false;
         self.menu_closed_at = std::time::Instant::now();
         cx.notify();
         true
@@ -432,7 +443,6 @@ impl Render for PlayerView {
         let mini = self.mini;
         if mini && self.menu.is_some() {
             self.menu = None;
-            self.menu_hovered = false;
         }
         let paused = pl.paused;
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
@@ -619,7 +629,7 @@ impl Render for PlayerView {
             .id(if mini { "player-mini" } else { "player-main" })
             .relative()
             .size_full()
-            .overflow_hidden()
+            .when(!mini, |d| d.overflow_hidden())
             .when(mini, |d| d.rounded_t(radius))
             .when(round_all, |d| d.rounded_xl())
             .when(self.drag_seek.is_some(), |d| d.cursor_pointer())
@@ -937,7 +947,7 @@ impl Render for PlayerView {
                     .right_3()
                     .bg(p.chip)
                     .occlude()
-                    .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Download")).build(window, cx))
+                    .tooltip(crate::ui::app::text_tooltip(translate("Download")))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev, window, cx| {
                         cx.stop_propagation();
@@ -988,12 +998,15 @@ impl Render for PlayerView {
                 self.hl_tick = None;
             }
             let elapsed = self.hl_shown_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-            if !self.hl_dismissed && elapsed < 3.0 {
+            let fade_dur = if crate::ui::animations_enabled() { 0.5 } else { 0.0 };
+            let total = 3.0 + fade_dur;
+            if !self.hl_dismissed && elapsed < total {
                 if self.hl_tick.is_none() {
                     self.hl_tick = Some(cx.spawn(async move |this, cx| loop {
                         cx.background_executor().timer(Duration::from_millis(100)).await;
                         let keep = this.update(cx, |v, cx| {
-                            let cont = !v.hl_dismissed && v.hl_shown_at.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+                            let lim = if crate::ui::animations_enabled() { 3.5 } else { 3.0 };
+                            let cont = !v.hl_dismissed && v.hl_shown_at.is_some_and(|t| t.elapsed().as_secs_f32() < lim);
                             if !cont {
                                 v.hl_tick = None;
                             }
@@ -1005,11 +1018,18 @@ impl Render for PlayerView {
                         }
                     }));
                 }
+                let hl_opacity = if elapsed <= 3.0 || fade_dur == 0.0 {
+                    1.0
+                } else {
+                    window.on_next_frame(|w, _| w.refresh());
+                    let ft = ((elapsed - 3.0) / fade_dur).clamp(0.0, 1.0);
+                    1.0 - ft
+                };
                 let pp = self.player.clone();
                 let start = h.start;
                 let rem = (3.0 - elapsed).clamp(0.0, 3.0);
                 let secs_left = rem.ceil().clamp(1.0, 3.0) as u32;
-                let frac = rem / 3.0;
+                let hl_accent = crate::ui::pal(cx).accent;
                 root = root.child(
                     div()
                         .id("sb-hl")
@@ -1023,16 +1043,14 @@ impl Render for PlayerView {
                         .gap_2()
                         .pl_3()
                         .pr_2()
-                        .pt_2()
-                        .pb_2p5()
-                        .rounded_md()
+                        .py_2()
+                        .rounded_xl()
+                        .opacity(hl_opacity)
                         .bg(hsla(0., 0., 0., 0.78))
-                        .border_1()
-                        .border_color(hsla(0., 0., 1., 0.2))
                         .text_color(white())
                         .text_sm()
                         .cursor_pointer()
-                        .child(icon("sparkles").size_4().text_color(rgb(0xff1684)))
+                        .child(icon("sparkles-fill").size_4().text_color(hl_accent))
                         .child(translate("Jump to highlight"))
                         .child(div().text_xs().text_color(hsla(0., 0., 1., 0.72)).child(format!("{secs_left}s")))
                         .child(
@@ -1053,15 +1071,6 @@ impl Render for PlayerView {
                                     this.hl_tick = None;
                                     cx.notify();
                                 })),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .bottom_0()
-                                .h(px(2.))
-                                .w(relative(frac))
-                                .bg(rgb(0xff1684)),
                         )
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
@@ -1125,7 +1134,10 @@ impl Render for PlayerView {
                                                     if pos + 1 < p.queue.len() {
                                                         p.play_queue_index(pos + 1, cx);
                                                         return;
-                                                    } else if p.loop_queue && !p.queue.is_empty() {
+                                                    } else if p.queue_loop != crate::player::controller::QueueLoop::Off && !p.queue.is_empty() {
+                                                        if p.queue_loop == crate::player::controller::QueueLoop::Once {
+                                                            p.queue_loop = crate::player::controller::QueueLoop::Off;
+                                                        }
                                                         p.play_queue_index(0, cx);
                                                         return;
                                                     }
@@ -1170,7 +1182,7 @@ impl Render for PlayerView {
             root = root.child(self.render_controls(time, duration, ui, seek_pill, seek_bar_only, window, cx));
         }
         if let Some(m) = self.menu {
-            root = root.child(self.render_menu(m, cx));
+            root = root.child(self.render_menu(m, window, cx));
         }
         let _ = p;
         root.into_any_element()
@@ -1375,9 +1387,9 @@ fn navigate_to_current(this: &mut PlayerView, window: &mut Window, cx: &mut Cont
     }
 }
 
-/// youtube.com's tooltip on a player button: what it does and its key.
+/// youtube.com's tooltip on a player button: what it does and its key right below in gray.
 fn control_tip(label: &'static str, key: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |window, cx| component::tooltip::Tooltip::new(format!("{} ({key})", translate(label))).build(window, cx)
+    crate::ui::app::sidebar_tooltip(label, Some(key))
 }
 
 /// A speed for display: "2x", "1.25x", "0.5x".
@@ -1521,7 +1533,14 @@ impl PlayerView {
                             .child(
                                 div()
                                     .id("mini-prev")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_9()
+                                    .rounded_full()
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                    .active(|s| s.bg(hsla(0., 0., 1., 0.28)))
                                     .child(icon("skip-back").size_6().text_color(white()))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
@@ -1537,7 +1556,14 @@ impl PlayerView {
                             .child(
                                 div()
                                     .id("mini-play")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_12()
+                                    .rounded_full()
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                    .active(|s| s.bg(hsla(0., 0., 1., 0.28)))
                                     .child(icon(if paused { "play" } else { "pause" }).size_10().text_color(white()))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
@@ -1550,7 +1576,14 @@ impl PlayerView {
                             .child(
                                 div()
                                     .id("mini-next")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_9()
+                                    .rounded_full()
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.16)))
+                                    .active(|s| s.bg(hsla(0., 0., 1., 0.28)))
                                     .child(icon("skip-forward").size_6().text_color(white()))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
@@ -1600,19 +1633,26 @@ impl PlayerView {
             .when_some(preview_frac, |d, pf| {
                 let target_t = (pf as f64 * duration).clamp(0.0, duration);
                 let label = format!("{} / {}", format_duration(target_t as u64), format_duration(duration as u64));
+                let blur = store::settings_snapshot().sidebar_blur;
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(16.))
+                        .bottom(px(14.))
                         .left(px(8.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(hsla(0., 0., 0., 0.78))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(white())
-                        .child(label),
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .when(blur, |el| el.child(crate::ui::backdrop_blur_layer(px(6.), hsla(0., 0., 0., 0.52))))
+                        .when(!blur, |el| el.bg(hsla(0., 0., 0., 0.78)))
+                        .child(
+                            div()
+                                .relative()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(white())
+                                .child(label),
+                        ),
                 )
             })
             .child(
@@ -1623,7 +1663,7 @@ impl PlayerView {
                     .left_0()
                     .w_full()
                     .pt(px(10.))
-                    .pb(px(4.))
+                    .pb_0()
                     .cursor_pointer()
                     .child(
                         div()
@@ -1686,23 +1726,83 @@ impl PlayerView {
         let storyboard = pl.storyboard.clone();
         let st = store::settings_snapshot();
         let heatmap = if st.show_heatmap { pl.heatmap.clone() } else { Vec::new() };
+        let has_prev = pl.has_previous();
         let has_next = pl.queue_pos.map(|i| i + 1 < pl.queue.len()).unwrap_or(false)
             || crate::player::controller::player(cx) == self.player && crate::ui::app::has_autoplay_next(cx);
         let chapter_title = pl.current_chapter().map(|c| c.title.clone());
         let is_live = pl.streams.as_ref().map(|s| s.is_live).unwrap_or(false);
         let sb_show = store::settings_snapshot().sponsorblock;
         let sb_actions = store::settings_snapshot().sb_actions.clone();
-        let frac = if duration > 0.0 { (time / duration) as f32 } else { 0.0 };
+        let fb_serial = pl.feedback_serial();
+        let fb_is_seek = matches!(pl.keyboard_feedback(), Some(KeyboardFeedback::Seek(_)));
+        if fb_serial != self.last_seek_serial {
+            self.last_seek_serial = fb_serial;
+            if fb_is_seek && duration > 0.0 && crate::ui::animations_enabled() && self.drag_seek.is_none() {
+                self.seek_anim = Some((self.last_shown_time, time, Instant::now()));
+            }
+        }
+        let bar_time = if self.drag_seek.is_some() {
+            self.seek_anim = None;
+            time
+        } else if let Some((from, to, started)) = self.seek_anim {
+            let raw = (started.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - raw).powi(3);
+            let shown = from + (to - from) * ease as f64;
+            if raw >= 1.0 {
+                self.seek_anim = None;
+                to
+            } else {
+                window.on_next_frame(|w, _| w.refresh());
+                shown
+            }
+        } else {
+            time
+        };
+        self.last_shown_time = bar_time;
+        let frac = if duration > 0.0 { (bar_time / duration) as f32 } else { 0.0 };
         let hover = self.hover_frac.filter(|_| duration > 0.0 && self.hovering && !seek_bar_only);
         let accent = p.accent;
         let seek_b = self.seek_bounds.clone();
         let vol_b = self.vol_bounds.clone();
-        let _ = window;
         // Narrow frames (the Shorts player) only get the essential buttons.
         let bar_w = f32::from(self.seek_bounds.get().size.width);
         let narrow = bar_w > 0.0 && bar_w < 560.0;
         // volume slider is hidden inside the volume button and slides out on hover (or drag)
         let vol_open = self.vol_hover || self.drag_vol;
+        let now = Instant::now();
+        let anim_on = crate::ui::animations_enabled();
+        let vol_target = if vol_open { 1.0 } else { 0.0 };
+        let vol_dt = now.duration_since(self.vol_anim_at).as_secs_f32().clamp(0.0, 0.1);
+        self.vol_anim_at = now;
+        if !anim_on {
+            self.vol_anim = vol_target;
+        } else {
+            let step = vol_dt / 0.18;
+            if self.vol_anim < vol_target {
+                self.vol_anim = (self.vol_anim + step).min(vol_target);
+            } else if self.vol_anim > vol_target {
+                self.vol_anim = (self.vol_anim - step).max(vol_target);
+            }
+            if (self.vol_anim - vol_target).abs() > 0.001 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+        }
+        let prev_target = if has_prev { 1.0 } else { 0.0 };
+        let prev_dt = now.duration_since(self.prev_anim_at).as_secs_f32().clamp(0.0, 0.1);
+        self.prev_anim_at = now;
+        if !anim_on {
+            self.prev_anim = prev_target;
+        } else {
+            let step = prev_dt / 0.22;
+            if self.prev_anim < prev_target {
+                self.prev_anim = (self.prev_anim + step).min(prev_target);
+            } else if self.prev_anim > prev_target {
+                self.prev_anim = (self.prev_anim - step).max(prev_target);
+            }
+            if (self.prev_anim - prev_target).abs() > 0.001 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+        }
         let hide_time = narrow && vol_open && bar_w < 400.0;
         let compact = bar_w > 0.0 && bar_w < 760.0;
 
@@ -1807,7 +1907,7 @@ impl PlayerView {
                 let k = 192.0 / sb.width.max(1) as f32;
                 (px(sb.width as f32 * k), px(sb.height as f32 * k))
             }).unwrap_or((px(192.), px(108.)));
-            let sb_el = storyboard.as_ref().filter(|_| store::settings_snapshot().show_storyboard).and_then(|sb| {
+            let sb_el = storyboard.as_ref().and_then(|sb| {
                 let (url, col, row, sheet_rows) = sb.frame_at(t, duration)?;
                 Some(
                     div()
@@ -1898,7 +1998,7 @@ impl PlayerView {
         });
 
         let pp = self.player.clone();
-        let ctl_btn = |id: &'static str, name: &str| {
+        let ctl_btn_sized = |id: &'static str, name: &str, icon_px: Pixels| {
             div()
                 .id(id)
                 .flex()
@@ -1909,8 +2009,12 @@ impl PlayerView {
                 .rounded_full()
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
-                .child(icon(name).size(if compact { px(20.) } else { px(24.) }).text_color(white()))
+                .child(icon(name).size(icon_px).text_color(white()))
         };
+        let ctl_btn = |id: &'static str, name: &str| {
+            ctl_btn_sized(id, name, if compact { px(20.) } else { px(24.) })
+        };
+        let main_icon_sz = if compact { px(16.) } else { px(19.) };
         let vol_icon = if muted || volume <= 0.0 { "volume-x" } else if volume < 50.0 { "volume-1" } else { "volume-2" };
         let vol_frac = if muted { 0.0 } else { (volume / 100.0).min(1.0) as f32 };
         // like youtube.com: a red dot at the live edge, grey behind it; clicking
@@ -1968,13 +2072,36 @@ impl PlayerView {
             .min_w_0()
             .items_center()
             .gap_1()
-            .child(ctl_btn("c-play", if paused { "play-fill" } else { "pause-fill" }).tooltip(control_tip(if paused { "Play" } else { "Pause" }, "k")).on_click({
+            .child(ctl_btn_sized("c-play", if paused { "play-fill" } else { "pause-fill" }, main_icon_sz).tooltip(control_tip(if paused { "Play" } else { "Pause" }, "k")).on_click({
                 let pp = pp.clone();
                 move |_, _, cx| pp.update(cx, |p, cx| { p.toggle_pause(cx); cx.notify() })
             }))
+            .when(self.prev_anim > 0.01, |d| {
+                let playback = self.player.clone();
+                let full_w = if compact { 32. } else { 40. };
+                let w = px(full_w * self.prev_anim);
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(w)
+                        .opacity(self.prev_anim)
+                        .when(self.prev_anim < 0.999, |d| d.overflow_hidden())
+                        .child(ctl_btn_sized("c-prev", "skip-back", main_icon_sz).tooltip(control_tip("Previous", "SHIFT+p")).on_click(move |_, window, cx| {
+                            if crate::player::controller::player(cx) == playback {
+                                crate::ui::app::play_previous(window, cx);
+                            } else {
+                                playback.update(cx, |p, cx| {
+                                    if let Some(index) = p.queue_pos.filter(|i| *i > 0) {
+                                        p.play_queue_index(index - 1, cx);
+                                    }
+                                });
+                            }
+                        })),
+                )
+            })
             .when(has_next, |d| {
                 let playback = self.player.clone();
-                d.child(ctl_btn("c-next", "skip-forward").tooltip(control_tip("Next", "SHIFT+n")).on_click(move |_, window, cx| {
+                d.child(ctl_btn_sized("c-next", "skip-forward", main_icon_sz).tooltip(control_tip("Next", "SHIFT+n")).on_click(move |_, window, cx| {
                     if crate::player::controller::player(cx) == playback {
                         crate::ui::app::play_next(window, cx);
                     } else {
@@ -1999,11 +2126,11 @@ impl PlayerView {
                             cx.notify();
                         }
                     }))
-                    .child(ctl_btn("c-mute", vol_icon).tooltip(control_tip(if muted { "Unmute" } else { "Mute" }, "m")).on_click({
+                    .child(ctl_btn_sized("c-mute", vol_icon, main_icon_sz).tooltip(control_tip(if muted { "Unmute" } else { "Mute" }, "m")).on_click({
                         let pp = pp.clone();
                         move |_, _, cx| pp.update(cx, |p, cx| { p.toggle_mute(); cx.notify() })
                     }))
-                    .when(vol_open, |d| {
+                    .when(self.vol_anim > 0.01, |d| {
                         let slider_w = if compact { 44.0 } else { 64.0 };
                         let total_w = slider_w + 16.0;
                         d.child(
@@ -2011,6 +2138,8 @@ impl PlayerView {
                                 .flex()
                                 .flex_none()
                                 .items_center()
+                                .w(px(total_w * self.vol_anim))
+                                .opacity(self.vol_anim)
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -2042,11 +2171,6 @@ impl PlayerView {
                                                 cx.notify();
                                             }),
                                         ),
-                                )
-                                .with_animation(
-                                    "vol-slide-out",
-                                    Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
-                                    move |wrap, t| wrap.w(px(total_w * t)),
                                 ),
                         )
                     }),
@@ -2098,12 +2222,12 @@ impl PlayerView {
             // Theater, Fullscreen
             .when(has_captions, |d| {
                 d.child(
-                    ctl_btn("c-cc", if caption_on { "captions" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
+                    ctl_btn("c-cc", if caption_on { "captions-fill" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
                         this.player.update(cx, |p, cx| p.toggle_captions(cx));
                     })),
                 )
             })
-            .child(ctl_btn("c-settings", "settings").when(self.menu.is_none(), |b| b.tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Settings")).build(window, cx))).on_click(cx.listener(|this, _, _, cx| {
+            .child(ctl_btn("c-settings", if self.menu.is_some() { "settings-fill" } else { "settings" }).when(self.menu.is_none(), |b| b.tooltip(crate::ui::app::text_tooltip(translate("Settings")))).on_click(cx.listener(|this, _, _, cx| {
                 // a mouse-down here already closed an open menu (outside click); don't reopen it
                 let just_closed = this.menu_closed_at.elapsed() < std::time::Duration::from_millis(400);
                 this.menu = if this.menu.is_some() || just_closed { None } else { Some(Menu::Main) };
@@ -2290,7 +2414,7 @@ impl PlayerView {
             .with_animation("stats-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
     }
 
-    fn render_menu(&mut self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = pal(cx).accent;
         let pl = self.player.read(cx);
         let row = |id: SharedString, icon_name: Option<&str>, label: String, value: Option<String>, active: bool| {
@@ -2368,17 +2492,12 @@ impl PlayerView {
             .bg(hsla(0., 0., 0.11, 0.92))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                if this.menu_hovered != *h {
-                    this.menu_hovered = *h;
-                    cx.notify();
-                }
-            }))
+            .on_hover(|h: &bool, window, _| crate::ui::widgets::set_scroll_hover("player-menu-wrap", *h, window))
             // any press outside the menu closes it, anywhere in the window
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.menu.is_some() {
                     this.menu = None;
-                    this.menu_hovered = false;
+                    crate::ui::widgets::set_scroll_hover("player-menu-wrap", false, window);
                     this.menu_closed_at = std::time::Instant::now();
                     cx.notify();
                 }
@@ -2388,7 +2507,7 @@ impl PlayerView {
             .id("player-menu-body")
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.menu_scroll)
             .py_2();
@@ -2516,14 +2635,16 @@ impl PlayerView {
                     })
                     .child({
                         let ambient = store::settings_snapshot().ambilight;
-                        row("m-amb".into(), Some("sparkles"), translate("Ambient light").into(), Some(translate(if ambient { "On" } else { "Off" }).into()), false)
+                        row("m-amb".into(), Some(if ambient { "sparkles-fill" } else { "sparkles" }), translate("Ambient light").into(), Some(translate(if ambient { "On" } else { "Off" }).into()), false)
                             .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Ambient); cx.notify() }))
                     })
                     .when(audio_tracks.len() > 1, |d| {
                         let cur = pl.audio_track.clone().unwrap_or_else(|| translate("Default").into());
                         d.child(row("m-a".into(), Some("languages"), translate("Audio track").into(), Some(cur), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Audio); cx.notify() })))
                     })
-                    .child(row("m-c".into(), Some("captions"), translate("Subtitles/CC").into(), Some(caption), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Captions); cx.notify() })))
+                    .when(pl.streams.as_ref().map(|s| !s.captions.is_empty()).unwrap_or(false), |d| {
+                        d.child(row("m-c".into(), Some(if pl.caption.is_some() { "captions-fill" } else { "captions-off" }), translate("Subtitles/CC").into(), Some(caption), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Captions); cx.notify() })))
+                    })
                     .child(row("m-s".into(), Some("gauge"), translate("Playback speed").into(), Some(speed_label(speed)), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Speed); cx.notify() })))
                     .child(row("m-q".into(), Some("sliders-horizontal"), translate("Quality").into(), Some(q), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Quality); cx.notify() })));
             }
@@ -2893,10 +3014,29 @@ impl PlayerView {
                 );
                 top_header = Some(hdr.into_any_element());
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
-                    body = body.child(row(SharedString::from(format!("co-{i}")), None, translate(label).into(), Some(value), false).on_click(cx.listener(move |t, _, _, cx| {
-                        t.menu = Some(Menu::CaptionPick(field));
-                        cx.notify();
-                    })));
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(format!("co-{i}")))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .h_10()
+                            .flex_none()
+                            .w_full()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(white())
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                            .child(div().flex_none().whitespace_nowrap().child(translate(label).to_string()))
+                            .child(div().flex_1().min_w_0().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(value))
+                            .child(icon("chevron-right").size_4().flex_none().text_color(white()))
+                            .on_click(cx.listener(move |t, _, _, cx| {
+                                t.menu = Some(Menu::CaptionPick(field));
+                                cx.notify();
+                            })),
+                    );
                 }
             }
             Menu::CaptionPick(field) => {
@@ -2932,22 +3072,16 @@ impl PlayerView {
                 }
             }
         }
+        let header_h = if top_header.is_some() { px(48.) } else { px(0.) };
+        let footer_h = if bottom_footer.is_some() { px(48.) } else { px(0.) };
+        let body_max_h = (max_h - header_h - footer_h).max(px(40.));
         let body_wrap = div()
             .relative()
-            .flex_1()
-            .min_h_0()
+            .w_full()
+            .max_h(body_max_h)
             .overflow_hidden()
-            .child(body)
-            .when(self.menu_hovered, |d| {
-                d.child(
-                    div().absolute().inset_0().child(
-                        gpui_kit::component::scroll::Scrollbar::vertical(&self.menu_scroll)
-                            .id("player-menu-scrollbar")
-                            .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                )
-            });
+            .child(body.max_h(body_max_h))
+            .children(crate::ui::widgets::hover_scrollbar_overlay("player-menu-wrap", &self.menu_scroll, window));
         let panel = panel.children(top_header).child(body_wrap).children(bottom_footer);
         div()
             .id("player-menu-wrap")

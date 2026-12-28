@@ -52,6 +52,7 @@ pub struct ShortsPage {
     sending_reactions: HashSet<String>,
     /// where the comments panel was drawn: the wheel scrolls comments there, not Shorts
     comments_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    comments_scroll: ScrollHandle,
     _sub: Subscription,
 }
 
@@ -106,6 +107,7 @@ impl ShortsPage {
             comment_draft: None,
             sending_reactions: HashSet::new(),
             comments_bounds: Default::default(),
+            comments_scroll: ScrollHandle::new(),
             _sub: sub,
         };
         let cur_playing = player(cx).read(cx).video.clone();
@@ -744,7 +746,7 @@ impl ShortsPage {
         div().flex().flex_col().child(el).child(col).into_any_element()
     }
 
-    fn render_comments(&mut self, h: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn render_comments(&mut self, h: Pixels, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let ready = self.comments.as_ref().and_then(|c| c.ready());
         let count = ready.and_then(|c| c.count_text.clone());
@@ -795,7 +797,7 @@ impl ShortsPage {
             .when(top_tok.is_some() || new_tok.is_some(), |d| {
                 d.child(div().flex().gap_2().child(sort_chip("sh-cm-top", t("Top"), top_tok, cx)).child(sort_chip("sh-cm-new", t("Newest"), new_tok, cx)))
             });
-        let mut body = div().id("sh-cm-list").flex_1().min_h_0().overflow_y_scroll().px_4().py_3().flex().flex_col().gap_4();
+        let mut body = div().id("sh-cm-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.comments_scroll).px_4().py_3().flex().flex_col().gap_4();
         // like the watch page: write a comment, or what it takes to be able to
         if let Some(page) = ready {
             if let Some(editor) = self.comment_editor(None, cx) {
@@ -858,7 +860,7 @@ impl ShortsPage {
             .border_1()
             .border_color(p.border)
             .child(header)
-            .child(body)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(crate::ui::widgets::nested_scroll_with_bar("sh-cm-wrap", &self.comments_scroll, body, window)))
             .into_any_element()
     }
 
@@ -1113,7 +1115,7 @@ impl Render for ShortsPage {
                 cx.refresh_windows();
             }
         };
-        let comments_panel = self.show_comments.then(|| self.render_comments(h, cx));
+        let comments_panel = self.show_comments.then(|| self.render_comments(h, window, cx));
         // beside the video when it fits; on a narrow window the panel opens over the
         // page's right side instead (it pushed the video off the left edge and covered it)
         let beside = ui.content_width >= w + px(380.) + rem * 10.;

@@ -57,6 +57,14 @@ const CONTINUE_PROMPT_IDLE: Duration = Duration::from_secs(60 * 60);
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QueueLoop {
+    #[default]
+    Off,
+    Once,
+    All,
+}
+
 pub struct Player {
     /// where captions sit above the bottom edge (see [`Player::set_caption_margin`])
     caption_margin: std::cell::Cell<u32>,
@@ -110,6 +118,7 @@ pub struct Player {
     pub video_size: (f64, f64),
     pub segments: Vec<Segment>,
     skipped: HashSet<String>,
+    sb_skipped_once: bool,
     pub sb_prompt: Option<Segment>,
     muted_by_sb: bool,
     /// blurred spatial glow around the player (Ambilight)
@@ -129,6 +138,8 @@ pub struct Player {
     going_back: Option<String>,
     queue_serial: u64,
     queue_shuffle: bool,
+    pub queue_unshuffled: Option<Vec<VideoItem>>,
+    pub queue_title: Option<String>,
     queue_scroll_y: Option<(u64, Pixels)>,
     pub chapters: Vec<Chapter>,
     pub heatmap: Vec<(f64, f64, f32)>,
@@ -139,7 +150,7 @@ pub struct Player {
     /// black bars found in recent frames, for the "Auto" aspect mode
     pub auto_crop: super::aspect::AutoCrop,
     pub loop_video: bool,
-    pub loop_queue: bool,
+    pub queue_loop: QueueLoop,
     load_serial: u64,
     last_progress_save: f64,
     history_report: Option<crate::api::web::PlaybackReport>,
@@ -340,6 +351,7 @@ impl Player {
             video_size: (16.0, 9.0),
             segments: Vec::new(),
             skipped: HashSet::new(),
+            sb_skipped_once: false,
             sb_prompt: None,
             muted_by_sb: false,
             caption: None,
@@ -350,6 +362,8 @@ impl Player {
             going_back: None,
             queue_serial: 0,
             queue_shuffle: false,
+            queue_unshuffled: None,
+            queue_title: None,
             queue_scroll_y: None,
             chapters: Vec::new(),
             heatmap: Vec::new(),
@@ -361,7 +375,7 @@ impl Player {
             ambient_tick: 0,
             auto_crop: Default::default(),
             loop_video: s.loop_video,
-            loop_queue: false,
+            queue_loop: QueueLoop::Off,
             load_serial: 0,
             history_report: None,
             last_progress_save: 0.0,
@@ -986,9 +1000,19 @@ impl Player {
                     self.play_queue_index(pos + 1, cx);
                     return;
                 }
-                if self.loop_queue && !self.queue.is_empty() {
-                    self.play_queue_index(0, cx);
-                    return;
+                if !self.queue.is_empty() {
+                    match self.queue_loop {
+                        QueueLoop::All => {
+                            self.play_queue_index(0, cx);
+                            return;
+                        }
+                        QueueLoop::Once => {
+                            self.queue_loop = QueueLoop::Off;
+                            self.play_queue_index(0, cx);
+                            return;
+                        }
+                        QueueLoop::Off => {}
+                    }
                 }
             }
         }
@@ -1021,6 +1045,7 @@ impl Player {
         continuation: Option<String>,
         authed: bool,
         shuffle: bool,
+        title: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.queue_serial += 1;
@@ -1028,6 +1053,8 @@ impl Player {
         self.queue = videos;
         self.queue_pos = Some(start_idx);
         self.queue_shuffle = shuffle;
+        self.queue_unshuffled = None;
+        self.queue_title = title.filter(|t| !t.trim().is_empty());
         self.queue_scroll_y = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
@@ -1078,11 +1105,17 @@ impl Player {
         Some(v)
     }
 
+    pub(crate) fn has_previous(&self) -> bool {
+        self.queue_pos.is_some_and(|i| i > 0) || !self.played_before.is_empty()
+    }
+
     pub fn replace_queue(&mut self, queue: Vec<VideoItem>, pos: Option<usize>) {
         self.queue_serial += 1;
         self.queue = queue;
         self.queue_pos = pos;
         self.queue_shuffle = false;
+        self.queue_unshuffled = None;
+        self.queue_title = None;
         self.queue_scroll_y = None;
     }
 
@@ -1093,25 +1126,16 @@ impl Player {
     pub fn on_queue_replaced(&mut self) {
         self.queue_serial += 1;
         self.queue_shuffle = false;
+        self.queue_unshuffled = None;
         self.queue_scroll_y = None;
     }
 
-    /// Drops watched videos (90% played, see `store::is_watched`) from the
-    /// queue, keeping the one that is playing. Returns how many were removed.
-    pub fn remove_watched(&mut self, watched: &HashSet<String>, cx: &mut Context<Self>) -> usize {
-        let before = self.queue.len();
-        self.queue_pos = retain_unwatched(&mut self.queue, self.queue_pos, watched);
-        let removed = before - self.queue.len();
-        if removed > 0 {
-            self.queue_scroll_y = None;
-            cx.emit(PlayerEvent::QueueChanged);
-            cx.notify();
-        }
-        removed
-    }
-
-    pub fn toggle_loop_queue(&mut self, cx: &mut Context<Self>) {
-        self.loop_queue = !self.loop_queue;
+    pub fn cycle_loop_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue_loop = match self.queue_loop {
+            QueueLoop::Off => QueueLoop::Once,
+            QueueLoop::Once => QueueLoop::All,
+            QueueLoop::All => QueueLoop::Off,
+        };
         cx.notify();
     }
 
@@ -1138,13 +1162,25 @@ impl Player {
 
     pub fn shuffle_queue(&mut self, cx: &mut Context<Self>) {
         use rand::seq::SliceRandom;
-        let cur = self.queue_pos.and_then(|i| self.queue.get(i).cloned());
-        self.queue.shuffle(&mut rand::rng());
-        if let Some(c) = cur {
-            self.queue_pos = self.queue.iter().position(|v| v.id == c.id);
+        if let Some(orig) = self.queue_unshuffled.take() {
+            let cur_id = self.queue_pos.and_then(|i| self.queue.get(i)).map(|v| v.id.clone());
+            self.queue = orig;
+            self.queue_shuffle = false;
+            if let Some(id) = cur_id {
+                self.queue_pos = self.queue.iter().position(|v| v.id == id);
+            }
+        } else {
+            self.queue_unshuffled = Some(self.queue.clone());
+            if let Some(idx) = self.queue_pos.filter(|&i| i < self.queue.len()) {
+                let cur = self.queue.remove(idx);
+                self.queue.shuffle(&mut rand::rng());
+                self.queue.insert(idx, cur);
+                self.queue_pos = Some(idx);
+            } else {
+                self.queue.shuffle(&mut rand::rng());
+            }
+            self.queue_shuffle = true;
         }
-        self.queue_shuffle = true;
-        self.queue_scroll_y = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
     }
@@ -1252,7 +1288,8 @@ impl Player {
                 continue;
             }
             match action {
-                "skip" if !self.skipped.contains(&seg.uuid) => {
+                "skip" if !self.sb_skipped_once && !self.skipped.contains(&seg.uuid) => {
+                    self.sb_skipped_once = true;
                     self.skipped.insert(seg.uuid.clone());
                     let back_to = seg.start;
                     self.seek_to(seg.end);
@@ -1386,6 +1423,7 @@ impl Player {
         self.eof = false;
         self.segments.clear();
         self.skipped.clear();
+        self.sb_skipped_once = false;
         self.sb_prompt = None;
         self.streams = None;
         self.storyboard = None;
@@ -2543,7 +2581,7 @@ fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
 
 /// Builds a low-res padded and blurred BGRA RenderImage around the video frame
 /// for real-time Ambilight glow (inspired by WesselKroos/youtube-ambilight).
-fn build_ambient_frame(
+pub(crate) fn build_ambient_frame(
     data: &[u8],
     w: u32,
     h: u32,
@@ -3271,6 +3309,7 @@ fn extend_queue(
 
 /// Removes watched videos while keeping the playing one, and returns its new index.
 /// Works on IDs, so it also cleans up a shuffled queue where watched videos are scattered.
+#[cfg(test)]
 fn retain_unwatched(queue: &mut Vec<VideoItem>, pos: Option<usize>, watched: &HashSet<String>) -> Option<usize> {
     let current = pos.and_then(|i| queue.get(i)).map(|v| v.id.clone());
     queue.retain(|v| current.as_deref() == Some(v.id.as_str()) || !watched.contains(&v.id));

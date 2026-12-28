@@ -479,7 +479,11 @@ fn access_token_for(cur: Stored) -> Option<String> {
 
 fn tv_context() -> Value {
     let s = crate::store::settings_snapshot();
-    json!({ "client": { "clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": s.language, "gl": s.region } })
+    if s.disable_auto_translate {
+        json!({ "client": { "clientName": "TVHTML5", "clientVersion": TV_VERSION, "gl": s.region } })
+    } else {
+        json!({ "client": { "clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": s.language, "gl": s.region } })
+    }
 }
 
 /// Authorized call to the TV Innertube client.

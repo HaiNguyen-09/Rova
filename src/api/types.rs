@@ -127,6 +127,7 @@ pub struct Comment {
     pub likes: String,
     pub reply_count: String,
     pub replies_token: Option<String>,
+    #[allow(dead_code)]
     pub is_creator: bool,
     pub is_verified: bool,
     pub is_pinned: bool,

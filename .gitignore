@@ -15,4 +15,5 @@ Thumbs.db
 
 # built in CI from the Khronos Vulkan-Loader sources
 /third_party/vulkan/
+/third_party/tools/
 /mpv.7z

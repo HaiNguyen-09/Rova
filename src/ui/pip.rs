@@ -348,7 +348,7 @@ impl Render for PipView {
                             .size(px(32.))
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Back to tab")).build(window, cx))
+                            .tooltip(crate::ui::app::text_tooltip(crate::i18n::t("Back to tab")))
                             .child(icon("picture-in-picture").size_4().text_color(white()))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();

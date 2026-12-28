@@ -14,8 +14,12 @@ fn region() -> (String, String) {
 }
 
 fn web_context() -> Value {
-    let (hl, gl) = region();
-    json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": hl, "gl": gl } })
+    let s = crate::store::settings_snapshot();
+    if s.disable_auto_translate {
+        json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "gl": s.region } })
+    } else {
+        json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": s.language, "gl": s.region } })
+    }
 }
 
 pub fn call(endpoint: &str, body: Value) -> Result<Value> {

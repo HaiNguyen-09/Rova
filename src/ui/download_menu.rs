@@ -7,7 +7,6 @@ use super::{blocking, icon, pal};
 use crate::api::streams;
 use crate::api::types::VideoItem;
 use crate::i18n::t as translate;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -83,9 +82,7 @@ pub struct DownloadMenu {
     resolutions: Vec<u32>,
     loading_res: bool,
     res_scroll: ScrollHandle,
-    res_hovered: bool,
     codec_scroll: ScrollHandle,
-    codec_hovered: bool,
 }
 
 pub fn open(pos: Point<Pixels>, video: VideoItem, window: &mut Window, cx: &mut App) {
@@ -119,9 +116,7 @@ pub fn open(pos: Point<Pixels>, video: VideoItem, window: &mut Window, cx: &mut 
             resolutions,
             loading_res,
             res_scroll: ScrollHandle::new(),
-            res_hovered: false,
             codec_scroll: ScrollHandle::new(),
-            codec_hovered: false,
         };
         if loading_res {
             cx.spawn(async move |this, cx| {
@@ -135,16 +130,18 @@ pub fn open(pos: Point<Pixels>, video: VideoItem, window: &mut Window, cx: &mut 
                         .collect();
                     heights.sort_unstable_by(|a, b| b.cmp(a));
                     heights.dedup();
-                    (!heights.is_empty()).then_some(heights)
+                    Some(heights)
                 })
                 .await;
                 let _ = this.update(cx, |this: &mut DownloadMenu, cx| {
                     this.loading_res = false;
                     if let Some(h) = fetched {
-                        this.resolutions = h;
-                        if !this.user_picked_res || !this.resolutions.contains(&this.selected_res) {
-                            let pref = crate::store::settings_snapshot().default_quality;
-                            this.selected_res = pick_default_res(&this.resolutions, pref);
+                        if !h.is_empty() {
+                            this.resolutions = h;
+                            if !this.user_picked_res || !this.resolutions.contains(&this.selected_res) {
+                                let pref = crate::store::settings_snapshot().default_quality;
+                                this.selected_res = pick_default_res(&this.resolutions, pref);
+                            }
                         }
                     }
                     cx.notify();
@@ -267,15 +264,32 @@ impl Render for DownloadMenu {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                row("dlm-audio".into(), Some("music"), translate("Audio").to_string(), Some("MP3 · 128k".to_string()), false)
+                            .child({
+                                div()
+                                    .id("dlm-audio")
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_3()
+                                    .mx_1()
+                                    .py_2()
+                                    .min_h(px(44.))
+                                    .rounded_lg()
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(text)
+                                    .hover(move |s| s.bg(hover))
+                                    .child(icon("music").size_5().text_color(text).flex_none())
+                                    .child(div().flex_1().min_w_0().truncate().child(translate("Audio").to_string()))
+                                    .child(div().text_xs().text_color(text2).flex_none().child("MP3 · 128k"))
                                     .on_click(move |_, _, cx| {
                                         cx.set_global(OpenMenu(None));
                                         cx.set_global(crate::ui::app::MenuTag(None));
                                         crate::downloads::start(video.clone(), Some("mp3-128".into()), cx);
                                         cx.refresh_windows();
-                                    }),
-                            )
+                                    })
+                            })
                             .child(
                                 row("dlm-other".into(), Some("file-text"), translate("Other").to_string(), None, true)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -330,37 +344,79 @@ impl Render for DownloadMenu {
                     )
                     .child(
                         div()
-                            .id("dlm-start")
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .flex_none()
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .bg(accent)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(white())
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.88))
-                            .child(translate("Download"))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                cx.set_global(OpenMenu(None));
-                                cx.set_global(crate::ui::app::MenuTag(None));
-                                let fmt = format!("v:{codec_key}:{selected_res}");
-                                crate::downloads::start(video_for_start.clone(), Some(fmt), cx);
-                                cx.refresh_windows();
-                            }),
+                            .child(
+                                div()
+                                    .id("dlm-start")
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(white())
+                                    .when(self.loading_res, |d| d.opacity(0.45))
+                                    .when(!self.loading_res, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.opacity(0.88))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.set_global(OpenMenu(None));
+                                                cx.set_global(crate::ui::app::MenuTag(None));
+                                                let fmt = format!("v:{codec_key}:{selected_res}");
+                                                crate::downloads::trigger_pulse();
+                                                crate::downloads::start(video_for_start.clone(), Some(fmt), cx);
+                                                cx.refresh_windows();
+                                            })
+                                    })
+                                    .child(translate("Download")),
+                            ),
                     );
-                let res_list = div()
-                    .id("dlm-res")
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_h(res_max_h)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.res_scroll)
-                    .py_1()
-                    .children(self.resolutions.iter().copied().map(|h| {
+                let res_list = if self.loading_res {
+                    let bar = if p.dark { hsla(0., 0., 1., 0.10) } else { hsla(0., 0., 0., 0.08) };
+                    div()
+                        .id("dlm-res")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_h(res_max_h)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.res_scroll)
+                        .py_1()
+                        .children((0..5).map(|i| {
+                            let w = match i {
+                                0 | 2 => px(64.),
+                                1 => px(52.),
+                                _ => px(44.),
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .mx_1()
+                                .h_10()
+                                .flex_none()
+                                .child(div().w_5().flex_none())
+                                .child(div().h(px(12.)).w(w).rounded_md().bg(bar))
+                                .when(i < 3, |d| d.child(div().h(px(10.)).w(px(34.)).rounded_sm().bg(bar)))
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("dlm-res")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_h(res_max_h)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.res_scroll)
+                        .py_1()
+                        .children(self.resolutions.iter().copied().map(|h| {
                         let active = self.selected_res == h;
                         let badge = if h >= 2160 {
                             Some("4K")
@@ -413,31 +469,18 @@ impl Render for DownloadMenu {
                                 this.user_picked_res = true;
                                 cx.notify();
                             }))
-                    }));
-                let res_show_sb = self.res_hovered && self.res_scroll.max_offset().y > px(0.);
+                    }))
+                    .into_any_element()
+                };
                 let res_wrap = div()
                     .id("dlm-res-wrap")
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        if this.res_hovered != *h {
-                            this.res_hovered = *h;
-                            cx.notify();
-                        }
-                    }))
+                    .on_hover(|h: &bool, window, _| crate::ui::widgets::set_scroll_hover("dlm-res-wrap", *h, window))
                     .child(res_list)
-                    .when(res_show_sb, |d| {
-                        d.child(
-                            div().absolute().inset_0().child(
-                                Scrollbar::vertical(&self.res_scroll)
-                                    .id("dlm-res-sb")
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                        )
-                    });
+                    .children(crate::ui::widgets::hover_scrollbar_overlay("dlm-res-wrap", &self.res_scroll, window));
 
                 let codecs = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
                 let codec_list = div()
@@ -487,7 +530,6 @@ impl Render for DownloadMenu {
                                 cx.notify();
                             }))
                     }));
-                let codec_show_sb = self.codec_hovered && self.codec_scroll.max_offset().y > px(0.);
                 let codec_wrap = div()
                     .id("dlm-codecs-wrap")
                     .relative()
@@ -495,23 +537,9 @@ impl Render for DownloadMenu {
                     .overflow_hidden()
                     .border_t_1()
                     .border_color(divider)
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        if this.codec_hovered != *h {
-                            this.codec_hovered = *h;
-                            cx.notify();
-                        }
-                    }))
+                    .on_hover(|h: &bool, window, _| crate::ui::widgets::set_scroll_hover("dlm-codecs-wrap", *h, window))
                     .child(codec_list)
-                    .when(codec_show_sb, |d| {
-                        d.child(
-                            div().absolute().inset_0().child(
-                                Scrollbar::vertical(&self.codec_scroll)
-                                    .id("dlm-codecs-sb")
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                        )
-                    });
+                    .children(crate::ui::widgets::hover_scrollbar_overlay("dlm-codecs-wrap", &self.codec_scroll, window));
 
                 container
                     .child(video_header)

@@ -1,7 +1,7 @@
 use crate::api::types::*;
 use crate::i18n::{t, tf};
 use crate::store;
-use crate::ui::app::{MenuItem, Route, confirm, navigate, open_menu, prompt_text};
+use crate::ui::app::{MenuItem, Route, confirm, navigate, prompt_text};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -392,7 +392,7 @@ impl Render for FeedPage {
             && self.account_feed.as_ref().is_some_and(|feed| feed.continuation.is_some());
         div().size_full().flex().flex_col()
             .child(div().flex_none().px_6().pt_4().child(header))
-            .child(div().relative().min_h_0().flex_1().child(scroll_viewport("feed-scroll", &self.scroll, body, window, cx)))
+            .child(div().relative().min_h_0().flex_1().child(scroll_viewport_no_bar("feed-scroll", &self.scroll, body, window, cx)))
             .when(can_load_older, |page| {
                 let loading = self.loading_older || self.refreshing;
                 page.child(div().flex_none().flex().justify_center().p_3().child(
@@ -611,7 +611,7 @@ impl Render for ChannelsPage {
                                 toast(cx, tf!("Unsubscribed from {0}", n));
                                 cx.refresh_windows();
                             }));
-                            open_menu(ev.position(), items, window, cx);
+                            crate::ui::app::open_menu_tagged(SharedString::from(format!("sub-more-{cid2}")), ev.position(), items, window, cx);
                         }),
                     ),
             );

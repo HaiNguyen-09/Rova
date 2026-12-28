@@ -612,7 +612,7 @@ impl Render for HomePage {
             .flex()
             .flex_col()
             .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
-            .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
+            .child(scroll_viewport_no_bar("home-scroll", &self.scroll, body, window, cx))
     }
 }
 

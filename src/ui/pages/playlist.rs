@@ -360,8 +360,9 @@ impl PlaylistPage {
             self.load_serial += 1;
             self.loading_more = false;
         }
+        let pl_title = (!self.title.trim().is_empty()).then(|| self.title.clone());
         player(cx).update(cx, |p, cx| {
-            p.set_playlist_queue(q, idx, continuation, authed, shuffle, cx);
+            p.set_playlist_queue(q, idx, continuation, authed, shuffle, pl_title, cx);
         });
         let list = if shuffle { None } else { Some(self.playlist_param()) };
         navigate(Route::Watch { id: first, playlist: list, start: None }, window, cx);
@@ -398,7 +399,6 @@ impl Render for PlaylistPage {
             .w(px(360.))
             .p_6()
             .rounded_2xl()
-            .bg(linear_gradient(180., linear_color_stop(p.hover, 0.), linear_color_stop(p.bg, 1.)))
             .child(
                 div()
                     .w_full()
@@ -490,14 +490,30 @@ impl Render for PlaylistPage {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        pill("pl-play", Some("play"), "Play all", cx)
+                    .child({
+                        let play_hover: Hsla = if p.dark { rgb(0xd9d9d9).into() } else { rgb(0x272727).into() };
+                        let play_active: Hsla = if p.dark { rgb(0xc4c4c4).into() } else { rgb(0x3a3a3a).into() };
+                        div()
+                            .id("pl-play")
+                            .flex()
                             .flex_1()
+                            .items_center()
                             .justify_center()
+                            .gap_2()
+                            .h_9()
+                            .px_4()
+                            .rounded_full()
                             .bg(p.chip_active_bg)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.chip_active_fg)
-                            .on_click(cx.listener(|this, _, window, cx| this.play(false, 0, window, cx))),
-                    )
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(play_hover))
+                            .active(move |s| s.bg(play_active))
+                            .child(icon("play").size_5().text_color(p.chip_active_fg))
+                            .child(t("Play all"))
+                            .on_click(cx.listener(|this, _, window, cx| this.play(false, 0, window, cx)))
+                    })
                     .child(pill("pl-shuffle", Some("shuffle"), "Shuffle", cx).flex_1().justify_center().on_click(cx.listener(|this, _, window, cx| this.play(true, 0, window, cx)))),
             )
             .when_some(self.description.clone().filter(|d| !d.is_empty()), |d, desc| d.child(div().text_xs().text_color(p.text2).child(desc)));

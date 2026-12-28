@@ -11,6 +11,7 @@ enum Group {
     General,
     Playback,
     Captions,
+    AmbientLight,
     Shorts,
     SponsorBlock,
     Content,
@@ -25,6 +26,7 @@ const GROUPS: &[(Group, &str, &str)] = &[
     (Group::General, "General", "circle-user"),
     (Group::Playback, "Playback", "circle-play"),
     (Group::Captions, "Captions", "captions"),
+    (Group::AmbientLight, "Ambient light", "sparkles"),
     (Group::Shorts, "Shorts", "zap"),
     (Group::SponsorBlock, "SponsorBlock & DeArrow", "shield-check"),
     (Group::Content, "Content filters", "funnel"),
@@ -34,9 +36,349 @@ const GROUPS: &[(Group, &str, &str)] = &[
     (Group::Data, "Data", "database"),
 ];
 
+static SPARKS_MP4: &[u8] = include_bytes!("../../../assets/sparks.mp4");
+
+struct AmbientPreview {
+    mpv: Option<std::sync::Arc<crate::player::mpv::Mpv>>,
+    frame: Option<std::sync::Arc<RenderImage>>,
+    ambient_frame: Option<std::sync::Arc<RenderImage>>,
+    old: Vec<std::sync::Arc<RenderImage>>,
+    amb_prev: Vec<f32>,
+    last_frame_at: std::time::Instant,
+    running: bool,
+    serial: u64,
+}
+
+impl AmbientPreview {
+    fn new() -> Self {
+        Self {
+            mpv: None,
+            frame: None,
+            ambient_frame: None,
+            old: Vec::new(),
+            amb_prev: Vec::new(),
+            last_frame_at: std::time::Instant::now(),
+            running: false,
+            serial: 0,
+        }
+    }
+
+    fn clear_images(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.frame.take() {
+            self.old.push(f);
+        }
+        if let Some(a) = self.ambient_frame.take() {
+            self.old.push(a);
+        }
+        for o in self.old.drain(..) {
+            cx.drop_image(o, None);
+        }
+        self.amb_prev.clear();
+    }
+
+    fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active == self.running {
+            return;
+        }
+        if !active {
+            self.serial = self.serial.wrapping_add(1);
+            if let Some(m) = self.mpv.take() {
+                let _ = m.command(&["stop"]);
+                drop(m);
+            }
+            self.clear_images(cx);
+            self.running = false;
+            return;
+        }
+        let Some(path) = Self::ensure_video_file() else {
+            return;
+        };
+        let (tx, rx) = futures::channel::mpsc::unbounded::<crate::player::mpv::MpvEvent>();
+        let opts: Vec<(&str, &str)> = vec![
+            ("vo", "libmpv"),
+            ("hwdec", "no"),
+            ("mute", "yes"),
+            ("aid", "no"),
+            ("sid", "no"),
+            ("loop-file", "inf"),
+            ("idle", "yes"),
+            ("ytdl", "no"),
+            ("terminal", "no"),
+            ("input-default-bindings", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("framedrop", "vo"),
+            ("zimg-fast", "yes"),
+            ("sws-scaler", "fast-bilinear"),
+        ];
+        let Ok(m) = crate::player::mpv::Mpv::new(&opts, move |ev| {
+            let _ = tx.unbounded_send(ev);
+        }) else {
+            return;
+        };
+        m.set_render_size(480, 270);
+        let path_str = path.to_string_lossy().into_owned();
+        let _ = m
+            .command(&["loadfile", &path_str, "replace", "-1", "pause=no"])
+            .or_else(|_| m.command(&["loadfile", &path_str, "replace", "pause=no"]));
+        self.mpv = Some(m);
+        self.running = true;
+        self.last_frame_at = std::time::Instant::now();
+        self.serial = self.serial.wrapping_add(1);
+        let my_gen = self.serial;
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut rx = rx;
+            while let Some(ev) = rx.next().await {
+                let mut frame = false;
+                for e in std::iter::once(ev).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                    match e {
+                        crate::player::mpv::MpvEvent::Frame => frame = true,
+                        crate::player::mpv::MpvEvent::Shutdown => return,
+                        _ => {}
+                    }
+                }
+                if !frame {
+                    continue;
+                }
+                let keep = this.update(cx, |ap, cx| {
+                    if !ap.running || ap.serial != my_gen {
+                        return false;
+                    }
+                    let Some(m) = ap.mpv.as_ref() else {
+                        return false;
+                    };
+                    let Some(f) = m.take_frame() else {
+                        return true;
+                    };
+                    let now = std::time::Instant::now();
+                    let dt = (now.saturating_duration_since(ap.last_frame_at)).as_secs_f32().clamp(0.01, 0.25);
+                    ap.last_frame_at = now;
+                    let s = store::settings_snapshot();
+                    let new_amb = if s.ambilight {
+                        crate::player::controller::build_ambient_frame(
+                            &f.data,
+                            f.width,
+                            f.height,
+                            s.ambilight_blur,
+                            s.ambilight_fade,
+                            dt,
+                            &mut ap.amb_prev,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
+                        let img = std::sync::Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                        if let Some(old) = ap.frame.replace(img) {
+                            ap.old.push(old);
+                        }
+                    }
+                    match new_amb {
+                        Some(a) => {
+                            if let Some(old) = ap.ambient_frame.replace(a) {
+                                ap.old.push(old);
+                            }
+                        }
+                        None => {
+                            if let Some(old) = ap.ambient_frame.take() {
+                                ap.old.push(old);
+                            }
+                        }
+                    }
+                    while ap.old.len() > 2 {
+                        let o = ap.old.remove(0);
+                        cx.drop_image(o, None);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_video_file() -> Option<std::path::PathBuf> {
+        let dir = store::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sparks-preview.mp4");
+        if std::fs::metadata(&p).map(|m| m.len() as usize == SPARKS_MP4.len()).unwrap_or(false) {
+            return Some(p);
+        }
+        std::fs::write(&p, SPARKS_MP4).ok()?;
+        Some(p)
+    }
+}
+
+impl Render for AmbientPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let s = store::settings_snapshot();
+        let theater = s.ambilight_layouts == "theater";
+        let op = (s.ambilight_opacity as f32 / 100.0).clamp(0.2, 1.0);
+        let spread_scale = 1.0 + (s.ambilight_spread as f32 / 200.0);
+        let bg_clear = p.bg.opacity(0.0);
+        let bar_bg = if p.dark { hsla(0., 0., 1., 0.14) } else { hsla(0., 0., 0., 0.12) };
+        let bar_bg_dim = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.07) };
+
+        let video_w = if theater { px(620.) } else { px(420.) };
+        let video_h = if theater { px(240.) } else { px(236.) };
+        let amb_w = video_w * spread_scale;
+        let amb_h = video_h * spread_scale;
+
+        let amb_layer = self.ambient_frame.clone().filter(|_| s.ambilight).map(|af| {
+            div()
+                .absolute()
+                .top((video_h - amb_h) * 0.5)
+                .left((video_w - amb_w) * 0.5)
+                .w(amb_w)
+                .h(amb_h)
+                .child(img(af).size_full().object_fit(ObjectFit::Fill).opacity(op))
+                .child(div().absolute().left_0().right_0().bottom_0().h(relative(0.38)).bg(linear_gradient(180., linear_color_stop(bg_clear, 0.), linear_color_stop(p.bg, 1.))))
+                .child(div().absolute().left_0().right_0().top_0().h(relative(0.18)).bg(linear_gradient(0., linear_color_stop(bg_clear, 0.), linear_color_stop(p.bg, 1.))))
+                .child(div().absolute().top_0().bottom_0().left_0().w(relative(0.18)).bg(linear_gradient(270., linear_color_stop(bg_clear, 0.), linear_color_stop(p.bg, 1.))))
+                .child(div().absolute().top_0().bottom_0().right_0().w(relative(0.18)).bg(linear_gradient(90., linear_color_stop(bg_clear, 0.), linear_color_stop(p.bg, 1.))))
+        });
+
+        let player_box = div()
+            .relative()
+            .flex_none()
+            .w(video_w)
+            .h(video_h)
+            .children(amb_layer)
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(0x000000))
+                    .when_some(self.frame.clone(), |d, f| d.child(img(f).size_full().object_fit(ObjectFit::Cover))),
+            );
+
+        // Wireframe metadata under the video (no text, no icons, no images)
+        let meta = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .w_full()
+            .min_w_0()
+            .child(div().h(px(14.)).w(relative(0.72)).rounded_md().bg(bar_bg))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().flex_none().size(px(28.)).rounded_full().bg(bar_bg))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(120.))
+                                    .child(div().h(px(9.)).w(relative(0.85)).rounded_sm().bg(bar_bg))
+                                    .child(div().h(px(7.)).w(relative(0.55)).rounded_sm().bg(bar_bg_dim)),
+                            )
+                            .child(div().flex_none().w(px(58.)).h(px(24.)).rounded_full().bg(bar_bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_none()
+                            .child(div().w(px(48.)).h(px(24.)).rounded_full().bg(bar_bg_dim))
+                            .child(div().size(px(24.)).rounded_full().bg(bar_bg_dim))
+                            .child(div().size(px(24.)).rounded_full().bg(bar_bg_dim)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded_lg()
+                    .bg(bar_bg_dim)
+                    .child(div().h(px(8.)).w(relative(0.35)).rounded_sm().bg(bar_bg))
+                    .child(div().h(px(7.)).w(relative(0.92)).rounded_sm().bg(bar_bg))
+                    .child(div().h(px(7.)).w(relative(0.68)).rounded_sm().bg(bar_bg)),
+            );
+
+        // Wireframe Up Next column (no text, no icons, no images)
+        let mut upnext = div().relative().flex().flex_col().gap_2().flex_1().min_w(px(160.));
+        for _ in 0..4 {
+            upnext = upnext.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_none().w(px(92.)).h(px(52.)).rounded_md().bg(bar_bg_dim))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .flex_1()
+                            .min_w_0()
+                            .pt_0p5()
+                            .child(div().h(px(8.)).w(relative(0.95)).rounded_sm().bg(bar_bg))
+                            .child(div().h(px(7.)).w(relative(0.65)).rounded_sm().bg(bar_bg_dim))
+                            .child(div().h(px(6.)).w(relative(0.45)).rounded_sm().bg(bar_bg_dim)),
+                    ),
+            );
+        }
+
+        div()
+            .relative()
+            .w_full()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.border)
+            .p_5()
+            .child(if theater {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .child(player_box)
+                    .child(div().flex().gap_4().w_full().min_w_0().child(div().flex_1().min_w_0().child(meta)).child(upnext))
+            } else {
+                div()
+                    .flex()
+                    .gap_4()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .child(div().flex().flex_col().gap_3().w(video_w).flex_none().child(player_box).child(meta))
+                    .child(upnext)
+            })
+    }
+}
+
 pub struct SettingsPage {
     group: Group,
     scroll: ScrollHandle,
+    ambient_preview: Entity<AmbientPreview>,
     inputs: Vec<(&'static str, &'static str, Entity<InputState>)>,
     keyword: Entity<InputState>,
     ytdlp_version: Option<String>,
@@ -52,6 +394,8 @@ pub struct SettingsPage {
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
     sb_serial: u64,
+    amb_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 4],
+    drag_amb: Option<usize>,
     _subs: Vec<Subscription>,
 }
 
@@ -117,9 +461,11 @@ impl SettingsPage {
                 cx.notify();
             }
         }));
+        let ambient_preview = cx.new(|_| AmbientPreview::new());
         let mut page = Self {
             group: Group::Appearance,
             scroll: ScrollHandle::new(),
+            ambient_preview,
             inputs,
             keyword,
             ytdlp_version: None,
@@ -130,6 +476,8 @@ impl SettingsPage {
             search,
             sb_stats: None,
             sb_serial: 0,
+            amb_bounds: std::array::from_fn(|_| std::rc::Rc::new(std::cell::Cell::new(Bounds::default()))),
+            drag_amb: None,
             _subs: subs,
         };
         page.load_sb_stats(cx);
@@ -146,6 +494,40 @@ impl SettingsPage {
             .detach();
         }
         page
+    }
+
+    fn amb_frac(bounds: Bounds<Pixels>, x: Pixels) -> f32 {
+        let w = f32::from(bounds.size.width);
+        if w <= 1.0 {
+            0.0
+        } else {
+            ((f32::from(x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0)
+        }
+    }
+
+    fn apply_amb_slider(idx: usize, frac: f32, cx: &mut App) {
+        let frac = frac.clamp(0.0, 1.0);
+        match idx {
+            0 => {
+                let v = (20.0 + frac * 80.0).round() as u32;
+                store::update_settings(|s| s.ambilight_opacity = v.clamp(20, 100));
+            }
+            1 => {
+                let v = (frac * 100.0).round() as u32;
+                store::update_settings(|s| s.ambilight_blur = v.min(100));
+            }
+            2 => {
+                let v = (frac * 1000.0).round() as u32;
+                store::update_settings(|s| s.ambilight_spread = v.min(1000));
+            }
+            3 => {
+                let v = (frac * 50.0).round() as u32;
+                store::update_settings(|s| s.ambilight_fade = v.min(50));
+            }
+            _ => {}
+        }
+        crate::player::controller::apply_settings(cx);
+        cx.refresh_windows();
     }
 
     /// Looks for yt-dlp and FFmpeg (again after either was downloaded).
@@ -219,6 +601,13 @@ fn sub_group<T>(label: &str, cx: &mut Context<T>, build: impl FnOnce(&mut Contex
         return None;
     }
     let p = pal(cx);
+    let heading = if searching {
+        USED_SUBGROUP.with(|u| u.set(true));
+        let group_name = SEARCH_GROUP.with(|g| g.borrow().clone());
+        format!("{group_name} > {}", t(label))
+    } else {
+        t(label).to_uppercase()
+    };
     Some(
         div()
             .flex()
@@ -230,7 +619,7 @@ fn sub_group<T>(label: &str, cx: &mut Context<T>, build: impl FnOnce(&mut Contex
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text2)
-                    .child(t(label).to_uppercase()),
+                    .child(heading),
             )
             .child(body),
     )
@@ -245,6 +634,10 @@ fn card(cx: &App) -> Div {
 thread_local! {
     /// Lower-case settings search text while rendering (rows that don't match hide).
     static QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Active top-level group name during settings search (for `Group > Section` breadcrumbs).
+    static SEARCH_GROUP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the current group rendered at least one `sub_group` during settings search.
+    static USED_SUBGROUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Index of the next visible row inside the current `card()` so dividers only go between rows.
     static CARD_ROW_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -604,6 +997,12 @@ impl SettingsPage {
                 cx,
             ))
             .child(row(
+                "Animation",
+                "",
+                switch("animations", s.animations, |s, v| s.animations = v, cx),
+                cx,
+            ))
+            .child(row(
                 "Always show scrollbars",
                 "Otherwise they appear when the pointer is over a page. Drag one, or click its track, to scroll",
                 switch("sbar", s.always_scrollbars, |s, v| s.always_scrollbars = v, cx),
@@ -704,7 +1103,7 @@ impl SettingsPage {
                                         let choices = addresses.into_iter().map(|address| {
                                             crate::ui::app::MenuItem::new("network", address.to_string(), move |window, cx| launch(address, window, cx))
                                         }).collect();
-                                        crate::ui::app::open_menu(event.position(), choices, window, cx);
+                                        crate::ui::app::open_menu_tagged("cast-addr", event.position(), choices, window, cx);
                                     }
                                 }
                             }))
@@ -718,11 +1117,32 @@ impl SettingsPage {
                     .child(row("YouTube language", "Titles, dates and YouTube's text", self.dropdown("dd-lang", crate::locale::LANGUAGES, s.language.clone(), |s, v| s.language = v, cx), cx))
                     .child(row("Region", "Trending, Explore and search results", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
                     .child(row("Force original audio", "Play the original language instead of auto-dubbed tracks", switch("orig", s.original_audio, |s, v| s.original_audio = v, cx), cx))
+                    .child(row(
+                        "Disable YouTube auto-translate",
+                        "Keep original video titles, chapters and descriptions instead of YouTube's automatic translations",
+                        switch("no-yt-translate", s.disable_auto_translate, |s, v| s.disable_auto_translate = v, cx),
+                        cx,
+                    ))
+            }))
+            .children(sub_group("Integrations", cx, |cx| {
+                card(cx)
+                    .child(row(
+                        "Discord Rich Presence",
+                        "Show what you're watching on your Discord profile",
+                        switch("discord-rpc", s.discord_rpc, |s, v| s.discord_rpc = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "Developer mode",
+                        "Show live diagnostic overlay (layout, player, Ambilight, Discord RPC)",
+                        switch("dev-mode", s.dev_mode, |s, v| s.dev_mode = v, cx),
+                        cx,
+                    ))
             }))
             .children(sub_group("About", cx, |cx| {
                 let mpv = crate::player::mpv::available();
                 card(cx)
-                    .child(row("Rova", "Version 1.4", div(), cx))
+                    .child(row("Rova", "Version 1.5", div(), cx))
                     .child(row("Made by", "h_nguynn0", div(), cx))
                     .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
                     .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
@@ -766,28 +1186,11 @@ impl SettingsPage {
             .children(sub_group("Player appearance", cx, |cx| {
                 card(cx)
                     .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
-                    .child(row(
-                        "Full-height theater mode",
-                        "Fit the video in the space below the top bar and tabs.",
-                        switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
-                        cx,
-                    ))
                     .child(row("Borderless video", "Remove the rounded frame and border around the video (does not apply to Picture-in-Picture)", switch("video-borderless", s.video_borderless, |s, v| s.video_borderless = v, cx), cx))
-                    .child(row("Ambient light (Ambilight)", "Real-time blurred glow of the video's colors around the player", switch("amb", s.ambilight, |s, v| s.ambilight = v, cx), cx))
-                    .child(row("Show video title in player", "Display the title in the upper-left corner of the player", switch("spt", s.show_player_title, |s, v| s.show_player_title = v, cx), cx))
-                    .child(row(
-                        "Controls shade",
-                        "Gradient behind the player controls",
-                        self.choice("shade", &[("light".to_string(), "Subtle"), ("default".to_string(), "Default"), ("strong".to_string(), "Strong")], s.controls_shade.clone(), |s, v| s.controls_shade = v, cx),
-                        cx,
-                    ))
                     .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
-                    .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
             }))
             .children(sub_group("Behavior & controls", cx, |cx| {
                 card(cx)
-                    .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
-                    .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
                     .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
                     .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
                     .child(row(
@@ -856,6 +1259,138 @@ impl SettingsPage {
                 ))
             })
             .child(row("Preview", "", caption_preview(&s), cx))
+    }
+
+    fn ambient_light(&self, cx: &mut Context<Self>) -> Div {
+        let s = store::settings_snapshot();
+        let p = pal(cx);
+        let presets: &[(&str, u32, u32, u32, u32)] = &[
+            ("Subtle", 55, 40, 140, 15),
+            ("Balanced", 85, 32, 212, 0),
+            ("Vivid", 100, 24, 360, 0),
+            ("Cinema", 95, 65, 520, 20),
+        ];
+        let preset_row = div().flex().flex_wrap().gap_1p5().children(presets.iter().map(|&(label, op, blur, spread, fade)| {
+            let active = s.ambilight_opacity == op && s.ambilight_blur == blur && s.ambilight_spread == spread && s.ambilight_fade == fade;
+            chip(SharedString::from(format!("amb-pre-{label}")), t(label), active, cx).on_click(move |_, window, cx| {
+                store::update_settings(|st| {
+                    st.ambilight_opacity = op;
+                    st.ambilight_blur = blur;
+                    st.ambilight_spread = spread;
+                    st.ambilight_fade = fade;
+                });
+                after_change("amb-preset", window, cx);
+            })
+        }));
+        let spread_pct = ((s.ambilight_spread as f32 / 10.0).round() as u32).min(100);
+        let fade_label = if s.ambilight_fade == 0 {
+            t("Off").to_string()
+        } else {
+            format!("{:.1}s", s.ambilight_fade as f32 * 0.1)
+        };
+        let sliders = [
+            (0usize, "Opacity", format!("{}%", s.ambilight_opacity), ((s.ambilight_opacity.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0)),
+            (1usize, "Blur", format!("{}%", s.ambilight_blur), (s.ambilight_blur as f32 / 100.0).clamp(0.0, 1.0)),
+            (2usize, "Spread", format!("{spread_pct}%"), (s.ambilight_spread as f32 / 1000.0).clamp(0.0, 1.0)),
+            (3usize, "Edge fade", fade_label, (s.ambilight_fade as f32 / 50.0).clamp(0.0, 1.0)),
+        ];
+        let mut settings_card = card(cx)
+            .child(row("Enable Ambient light", "Real-time blurred glow of the video's colors around the player", switch("amb", s.ambilight, |s, v| s.ambilight = v, cx), cx))
+            .child(row("Preset", "", preset_row, cx))
+            .child(row(
+                "Active in layouts",
+                "",
+                self.choice(
+                    "amb-layout",
+                    &[("all".to_string(), "All"), ("default".to_string(), "Default only"), ("theater".to_string(), "Theater only")],
+                    s.ambilight_layouts.clone(),
+                    |s, v| s.ambilight_layouts = v,
+                    cx,
+                ),
+                cx,
+            ));
+        for (idx, label, val_str, frac) in sliders {
+            let cell = self.amb_bounds[idx].clone();
+            let slider_el = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("amb-set-sl-{idx}")))
+                        .w(px(240.))
+                        .h_6()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .relative()
+                        .child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(p.hover)
+                                .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-5.))
+                                        .left(relative(frac))
+                                        .ml(px(-7.))
+                                        .size(px(14.))
+                                        .rounded_full()
+                                        .bg(p.accent)
+                                        .border_2()
+                                        .border_color(p.surface),
+                                ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.drag_amb = Some(idx);
+                                let f = Self::amb_frac(this.amb_bounds[idx].get(), ev.position.x);
+                                Self::apply_amb_slider(idx, f, cx);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(div().w(px(46.)).text_right().text_sm().text_color(p.text2).child(val_str));
+            settings_card = settings_card.child(row(label, "", slider_el, cx));
+        }
+        settings_card = settings_card.child(row(
+            "Reset to defaults",
+            "",
+            div()
+                .id("amb-reset")
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(p.chip)
+                .hover(move |s| s.bg(p.hover))
+                .text_sm()
+                .text_color(p.text)
+                .child(t("Reset"))
+                .on_click(|_, window, cx| {
+                    store::update_settings(|st| {
+                        st.ambilight_opacity = 85;
+                        st.ambilight_blur = 32;
+                        st.ambilight_spread = 212;
+                        st.ambilight_fade = 0;
+                        st.ambilight_layouts = "all".into();
+                    });
+                    after_change("amb-reset", window, cx);
+                }),
+            cx,
+        ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.ambient_preview.clone())
+            .child(settings_card)
     }
 
     fn shorts(&self, cx: &mut Context<Self>) -> Div {
@@ -1243,8 +1778,45 @@ impl SettingsPage {
 
     fn downloads(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
+        let dir_input = self.input("download_dir");
         card(cx)
-            .child(row("Download folder", "", text_field(&self.input("download_dir"), 360., cx), cx))
+            .child(row(
+                "Download folder",
+                "",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(text_field(&dir_input, 270., cx))
+                    .child(pill("dl-browse", Some("folder-open"), "Browse", cx).on_click(move |_, window, cx| {
+                        let wh = window.window_handle();
+                        let dir_input = dir_input.clone();
+                        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some(t("Select download folder").into()),
+                        });
+                        cx.spawn(async move |cx| {
+                            let picked = rx.await.ok().and_then(|r| r.ok()).flatten().and_then(|p| p.into_iter().next());
+                            if let Some(dir) = picked {
+                                let path = dir.to_string_lossy().into_owned();
+                                let _ = cx.update(|cx| {
+                                    store::update_settings(|s| {
+                                        s.download_dir = path.clone();
+                                        s.download_dir_chosen = true;
+                                    });
+                                    let _ = wh.update(cx, |_, window, cx| {
+                                        dir_input.update(cx, |i, cx| i.set_value(path, window, cx));
+                                    });
+                                    cx.refresh_windows();
+                                });
+                            }
+                        })
+                        .detach();
+                    })),
+                cx,
+            ))
             .child(row("File name", "Use {title}, {channel} and {id}. Leave empty for the default", text_field(&self.input("download_name"), 360., cx), cx))
             .child(row(
                 "Default format",
@@ -1449,6 +2021,7 @@ impl Render for SettingsPage {
             Group::General => this.account_and_language(cx),
             Group::Playback => this.playback(cx),
             Group::Captions => this.captions(cx),
+            Group::AmbientLight => this.ambient_light(cx),
             Group::Shorts => this.shorts(cx),
             Group::SponsorBlock => this.sponsorblock(cx),
             Group::Content => this.content(cx),
@@ -1457,29 +2030,37 @@ impl Render for SettingsPage {
             Group::Network => this.network(cx),
             Group::Data => this.data_and_about(cx),
         };
+        let ambient_visible = self.group == Group::AmbientLight && query.is_empty() && window.bounds().size.height > px(0.);
+        self.ambient_preview.update(cx, |ap, cx| ap.set_active(ambient_visible, cx));
         if !query.is_empty() {
             let mut all = div().flex().flex_col().gap_5();
             let mut any = false;
             for (grp, name, _) in GROUPS {
                 HITS.with(|h| h.set(0));
+                USED_SUBGROUP.with(|u| u.set(false));
+                SEARCH_GROUP.with(|g| *g.borrow_mut() = t(name).to_string());
                 let body = render_group(self, *grp, cx);
                 if HITS.with(|h| h.get()) > 0 {
                     any = true;
-                    all = all.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .pb_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text2)
-                                    .child(t(name).to_uppercase()),
-                            )
-                            .child(body),
-                    );
+                    if USED_SUBGROUP.with(|u| u.get()) {
+                        all = all.child(body);
+                    } else {
+                        all = all.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .pb_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text2)
+                                        .child(t(name).to_uppercase()),
+                                )
+                                .child(body),
+                        );
+                    }
                 }
             }
             if !any {
@@ -1503,17 +2084,41 @@ impl Render for SettingsPage {
         let content = render_group(self, self.group, cx);
         let title = GROUPS.iter().find(|s| s.0 == self.group).map(|s| t(s.1)).unwrap_or("");
         page_scroll("settings-scroll", &self.scroll).child(
-            div().flex().justify_center().gap_8().px_6().pt_6().pb_24().child(nav).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .flex_1()
-                    .max_w(px(860.))
-                    .min_w_0()
-                    .child(section_title(title, cx).text_2xl())
-                    .child(content),
-            ),
+            div()
+                .flex()
+                .justify_center()
+                .gap_8()
+                .px_6()
+                .pt_6()
+                .pb_24()
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    let Some(idx) = this.drag_amb else { return };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.drag_amb = None;
+                        return;
+                    }
+                    let f = Self::amb_frac(this.amb_bounds[idx].get(), ev.position.x);
+                    Self::apply_amb_slider(idx, f, cx);
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.drag_amb = None;
+                    }),
+                )
+                .child(nav)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .flex_1()
+                        .max_w(px(860.))
+                        .min_w_0()
+                        .child(section_title(title, cx).text_2xl())
+                        .child(content),
+                ),
         )
     }
 }

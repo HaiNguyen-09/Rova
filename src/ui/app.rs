@@ -71,7 +71,6 @@ impl Global for UiState {}
 /// full menu over the page, as it does on watch pages.
 const RAIL_BELOW: f32 = 1000.0;
 const NO_SIDEBAR_BELOW: f32 = 800.0;
-pub const TAB_BAR_HEIGHT: f32 = 38.0;
 
 pub struct AppHandle(pub WeakEntity<AppView>);
 impl Global for AppHandle {}
@@ -418,18 +417,19 @@ pub struct OpenMenu(pub Option<(Point<Pixels>, MenuContent)>);
 impl Global for OpenMenu {}
 
 #[derive(Default)]
-pub struct MenuTag(pub Option<&'static str>);
+pub struct MenuTag(pub Option<SharedString>);
 impl Global for MenuTag {}
 
 #[derive(Default)]
-pub struct MenuClosedAt(pub Option<(&'static str, std::time::Instant)>);
+pub struct MenuClosedAt(pub Option<(SharedString, std::time::Instant)>);
 impl Global for MenuClosedAt {}
 
 /// Returns true if clicking the button identified by `tag` should close the menu
 /// (either it is already open for `tag`, or an outside-down just closed it).
-pub fn should_toggle_close_menu(tag: &'static str, cx: &mut App) -> bool {
+pub fn should_toggle_close_menu(tag: impl Into<SharedString>, cx: &mut App) -> bool {
+    let tag: SharedString = tag.into();
     let is_open = cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).is_some()
-        && cx.try_global::<MenuTag>().and_then(|t| t.0) == Some(tag);
+        && cx.try_global::<MenuTag>().and_then(|t| t.0.as_ref()) == Some(&tag);
     if is_open {
         cx.set_global(OpenMenu(None));
         cx.set_global(MenuTag(None));
@@ -438,8 +438,8 @@ pub fn should_toggle_close_menu(tag: &'static str, cx: &mut App) -> bool {
     }
     let just_closed = cx
         .try_global::<MenuClosedAt>()
-        .and_then(|c| c.0)
-        .is_some_and(|(t, at)| t == tag && at.elapsed() < std::time::Duration::from_millis(300));
+        .and_then(|c| c.0.as_ref())
+        .is_some_and(|(t, at)| t == &tag && at.elapsed() < std::time::Duration::from_millis(300));
     if just_closed {
         cx.set_global(MenuClosedAt(None));
         return true;
@@ -461,7 +461,7 @@ pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, 
     cx.refresh_windows();
 }
 
-pub fn open_menu_tagged(tag: &'static str, pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
+pub fn open_menu_tagged(tag: impl Into<SharedString>, pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
     if should_toggle_close_menu(tag, cx) {
         return;
     }
@@ -929,35 +929,60 @@ impl Render for Shell {
 struct SidebarTooltip {
     title: String,
     shortcut: Option<&'static str>,
+    max_w: Option<Pixels>,
 }
 
 impl Render for SidebarTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
+        let blur = crate::store::settings_snapshot().sidebar_blur;
         let bg: Hsla = if p.dark { rgb(0x282828).into() } else { p.surface2 };
-        let border: Hsla = if p.dark { rgb(0x3a3a3a).into() } else { p.border };
+        let blur_bg: Hsla = if p.dark { hsla(0., 0., 0.14, 0.72) } else { p.surface2.opacity(0.78) };
         div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(10.))
-            .py(px(6.))
+            .relative()
             .rounded(px(8.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
+            .overflow_hidden()
+            .font_family(crate::ui::APP_FONT)
+            .when_some(self.max_w, |d, w| d.max_w(w))
+            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(8.), blur_bg)))
+            .when(!blur, |d| d.bg(bg))
             .shadow_md()
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(self.title.clone()))
-            .when_some(self.shortcut, |d, sc| {
-                d.child(div().text_size(px(11.)).text_color(p.text2).child(sc))
-            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(self.title.clone()))
+                    .when_some(self.shortcut, |d, sc| {
+                        d.child(div().text_size(px(11.)).text_color(p.text2).child(sc))
+                    }),
+            )
     }
 }
 
 pub(crate) fn sidebar_tooltip(title: &'static str, shortcut: Option<&'static str>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
         let title = t(title).to_string();
-        cx.new(|_| SidebarTooltip { title, shortcut }).into()
+        cx.new(|_| SidebarTooltip { title, shortcut, max_w: None }).into()
+    }
+}
+
+pub(crate) fn text_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| {
+        let title = text.to_string();
+        cx.new(|_| SidebarTooltip { title, shortcut: None, max_w: None }).into()
+    }
+}
+
+pub(crate) fn text_tooltip_max_w(text: impl Into<SharedString>, max_w: Pixels) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| {
+        let title = text.to_string();
+        cx.new(|_| SidebarTooltip { title, shortcut: None, max_w: Some(max_w) }).into()
     }
 }
 
@@ -1021,7 +1046,9 @@ pub struct AppView {
     /// sidebar subscriptions list: all channels instead of the first few
     subs_expanded: bool,
     sidebar_scroll: ScrollHandle,
-    sidebar_hovered: bool,
+    dlp_scroll: ScrollHandle,
+    /// Download rows currently animating out: job_id -> (started_at, delete_file)
+    removing_dl: std::collections::HashMap<u64, (std::time::Instant, bool)>,
     /// downloads dropdown under the topbar button
     dl_panel: bool,
     _subs: Vec<Subscription>,
@@ -1382,7 +1409,8 @@ impl AppView {
             sidebar_animate: false,
             subs_expanded: false,
             sidebar_scroll: ScrollHandle::new(),
-            sidebar_hovered: false,
+            dlp_scroll: ScrollHandle::new(),
+            removing_dl: std::collections::HashMap::new(),
             dl_panel: false,
             space_down: false,
             _subs: subs,
@@ -1397,7 +1425,7 @@ impl AppView {
         self.drawer_closing = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             let _ = this.update(cx, |app, cx| {
                 if !app.drawer_open && app.drawer_closing {
                     app.drawer_closing = false;
@@ -1963,7 +1991,7 @@ impl AppView {
             MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
             MenuItem::new("incognito", t("Turn off Incognito"), |_, cx| set_incognito(false, cx)),
         ];
-        open_menu(pos, items, window, cx);
+        open_menu_tagged("incognito-menu", pos, items, window, cx);
     }
 
     fn open_signed_in_menu(acc: crate::api::auth::Account, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
@@ -2016,7 +2044,7 @@ impl AppView {
             }),
             MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
         ];
-        open_menu(pos, items, window, cx);
+        open_menu_tagged("account-menu", pos, items, window, cx);
     }
 
     pub fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
@@ -2402,37 +2430,30 @@ impl AppView {
         self.tabs.len() >= 2 || store::settings_snapshot().always_show_tab_bar
     }
 
-    fn render_tabs(&mut self, transparent: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_tabs(&mut self, bottom_offset: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.tab_bar_visible() {
             return None;
         }
         let p = pal(cx);
+        let blur = store::settings_snapshot().sidebar_blur;
+        let dock_bg: Hsla = if !blur {
+            p.surface2
+        } else if p.dark {
+            hsla(0., 0., 0.11, 0.72)
+        } else {
+            p.surface2.opacity(0.78)
+        };
+        let dock_border: Hsla = if p.dark { hsla(0., 0., 1., 0.14) } else { p.border };
+        let active_bg: Hsla = if p.dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.08) };
+        let inactive_hover: Hsla = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.06) };
+        let inactive_text: Hsla = if p.dark { hsla(0., 0., 0.90, 0.85) } else { p.text2 };
         let mut strip = div()
             .id("tabs")
             .flex()
-            .flex_none()
             .items_center()
             .gap_1()
-            .h(px(TAB_BAR_HEIGHT))
-            .px_6()
-            .bg(if transparent { hsla(0., 0., 0., 0.) } else { p.bg })
-            .when(!transparent, |d| d.border_b_1().border_color(p.border))
+            .min_w_0()
             .overflow_x_scroll();
-        let inactive_bg: Hsla = if transparent {
-            if p.dark { hsla(0., 0., 0.38, 0.54) } else { hsla(0., 0., 0.86, 0.65) }
-        } else if p.dark {
-            hsla(0., 0., 0.48, 0.36)
-        } else {
-            hsla(0., 0., 0.86, 0.82)
-        };
-        let inactive_hover: Hsla = if transparent {
-            if p.dark { hsla(0., 0., 0.48, 0.66) } else { hsla(0., 0., 0.80, 0.76) }
-        } else if p.dark {
-            hsla(0., 0., 0.56, 0.45)
-        } else {
-            p.hover
-        };
-        let inactive_text: Hsla = if p.dark { hsla(0., 0., 0.94, 0.92) } else { p.text2 };
         let tab_count = self.tabs.len();
         for i in 0..tab_count {
             let active = i == self.active_tab;
@@ -2447,14 +2468,15 @@ impl AppView {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .h(px(30.))
+                    .h(px(32.))
                     .pl_3()
-                    .pr_1()
-                    .w(if pinned { px(160.) } else { px(200.) })
-                    .rounded_lg()
+                    .pr_1p5()
+                    .min_w(if pinned { px(96.) } else { px(110.) })
+                    .max_w(if pinned { px(160.) } else { px(195.) })
+                    .rounded_full()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(p.surface2))
-                    .when(!active, |d| d.bg(inactive_bg).hover(move |d| d.bg(inactive_hover)))
+                    .when(active, |d| d.bg(active_bg).border_1().border_color(p.accent.opacity(0.7)))
+                    .when(!active, |d| d.hover(move |d| d.bg(inactive_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, _| {
@@ -2538,7 +2560,7 @@ impl AppView {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(22.))
+                                .size(px(20.))
                                 .child(icon("pin").size_3p5().text_color(p.accent)),
                         )
                     })
@@ -2550,9 +2572,9 @@ impl AppView {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(22.))
-                                .rounded_md()
-                                .hover(|d| d.bg(p.hover))
+                                .size(px(20.))
+                                .rounded_full()
+                                .hover(move |d| d.bg(inactive_hover))
                                 .child(icon("x").size_3p5().text_color(inactive_text))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2565,21 +2587,57 @@ impl AppView {
                     }),
             );
         }
-        strip = strip.child(
+        let dock = div()
+            .id("tab-dock")
+            .occlude()
+            .relative()
+            .flex()
+            .items_center()
+            .max_w(relative(0.86))
+            .overflow_hidden()
+            .rounded_full()
+            .border_1()
+            .border_color(dock_border)
+            .shadow_2xl()
+            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(18.), dock_bg)))
+            .when(!blur, |d| d.bg(dock_bg))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1p5()
+                    .min_w_0()
+                    .child(strip)
+                    .child(div().flex_none().w(px(1.)).h(px(18.)).mx_1().bg(dock_border))
+                    .child(
+                        div()
+                            .id("tab-new")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(inactive_hover))
+                            .child(icon("plus").size_4().text_color(p.text2))
+                            .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
+                    ),
+            );
+        Some(
             div()
-                .id("tab-new")
+                .absolute()
+                .bottom(bottom_offset)
+                .left_0()
+                .right_0()
                 .flex()
-                .flex_none()
-                .items_center()
                 .justify_center()
-                .size(px(30.))
-                .rounded_lg()
-                .cursor_pointer()
-                .hover(|d| d.bg(p.hover))
-                .child(icon("plus").size_4().text_color(p.text2))
-                .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-        );
-        Some(strip.into_any_element())
+                .child(dock)
+                .into_any_element(),
+        )
     }
 
     fn cache_view_for(route: &Route, page: AnyView) -> Option<AnyView> {
@@ -2741,23 +2799,34 @@ impl AppView {
         self.go(Route::Search(q), window, cx);
     }
 
-    /// Reloads the current page (the watch page keeps the player going).
+    /// Reloads the current page (and reloads the media on the watch page).
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(OpenMenu(None));
         if let Route::Watch { id, playlist, .. } = self.route.clone() {
             let t = player(cx).read(cx).time;
+            let resume = (t > 0.5).then_some(t);
+            crate::api::streams::invalidate(&id);
+            let pl = player(cx);
+            pl.update(cx, |p, cx| {
+                if let Some(v) = p.video.clone().filter(|v| v.id == id) {
+                    p.play(v, resume, cx);
+                }
+            });
             self.route = Route::Watch { id, playlist, start: Some(t) };
         }
         self.page = build_page(&self.route, window, cx);
         cx.notify();
     }
 
-    fn render_dl_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_dl_button(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let nav_hover = crate::ui::cards::card_hover_bg(p);
         let nav_active: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
         let (active, prog) = crate::downloads::summary(cx);
         let open = self.dl_panel;
+        let pending = crate::downloads::has_pending_start(cx);
+        let pulse = crate::downloads::pulse_progress(window, pending);
+        let pulse_wave = pulse.map(|t| (t * std::f32::consts::PI).sin()).unwrap_or(0.0);
         let mut btn = div()
             .id("dl")
             .relative()
@@ -2773,6 +2842,7 @@ impl AppView {
             .hover(move |s| s.bg(nav_hover))
             .active(move |s| s.bg(nav_active))
             .on_click(cx.listener(|this, _, _, cx| {
+                crate::downloads::clear_pulse();
                 this.dl_panel ^= true;
                 cx.notify();
             }));
@@ -2796,41 +2866,81 @@ impl AppView {
                         .rounded_full()
                         .bg(p.border)
                         .child(div().h_full().rounded_full().bg(p.accent).w(relative(prog.clamp(0.04, 1.0)))),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(1.))
-                        .right(px(0.))
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(p.accent)
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(white())
-                        .child(active.to_string())
-                        .with_animation(
-                            SharedString::from(format!("dl-badge-{active}")),
-                            Animation::new(std::time::Duration::from_millis(350)).with_easing(ease_out_quint()),
-                            |d, t| d.opacity(t),
-                        ),
                 );
         } else {
             btn = btn.child(icon("download").text_color(p.text));
         }
+        if active > 0 || pulse.is_some() {
+            let count = active.max(1);
+            let dot_size = px(16. + 2.5 * pulse_wave);
+            if let Some(t) = pulse {
+                let halo_size = px(16. + 18. * t);
+                let offset = (halo_size - px(16.)) * 0.5;
+                btn = btn.child(
+                    div()
+                        .absolute()
+                        .top(px(1.) - offset)
+                        .right(px(0.) - offset)
+                        .size(halo_size)
+                        .rounded_full()
+                        .bg(p.accent.opacity(0.55 * (1.0 - t))),
+                );
+            }
+            let dot_offset = (dot_size - px(16.)) * 0.5;
+            let dot = div()
+                .absolute()
+                .top(px(1.) - dot_offset)
+                .right(px(0.) - dot_offset)
+                .min_w(dot_size)
+                .h(dot_size)
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.accent)
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(white())
+                .child(count.to_string());
+            let dot_el = if pulse.is_none() {
+                dot.with_animation(
+                    SharedString::from(format!("dl-badge-{count}")),
+                    Animation::new(std::time::Duration::from_millis(350)).with_easing(ease_out_quint()),
+                    |d, t| d.opacity(t),
+                )
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            };
+            btn = btn.child(dot_el);
+        }
         btn.into_any_element()
     }
 
-    fn render_dl_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_dl_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.dl_panel {
+            self.removing_dl.clear();
             return None;
         }
         use crate::downloads::{self, JobStatus};
+        let done_remove: Vec<(u64, bool)> = self
+            .removing_dl
+            .iter()
+            .filter(|(_, (at, _))| at.elapsed() >= std::time::Duration::from_millis(420))
+            .map(|(id, (_, del))| (*id, *del))
+            .collect();
+        for (id, del) in done_remove {
+            self.removing_dl.remove(&id);
+            if del {
+                downloads::delete_file(id, cx);
+            } else {
+                downloads::remove(id, cx);
+            }
+        }
+        if !self.removing_dl.is_empty() {
+            window.on_next_frame(|window, _| window.refresh());
+        }
         let p = pal(cx);
         let radius = rems(0.375 * thumbnail_corner_scale());
         let mut jobs = cx.try_global::<downloads::Downloads>().map(|d| d.jobs.lock().clone()).unwrap_or_default();
@@ -2850,7 +2960,14 @@ impl AppView {
                 .tooltip(sidebar_tooltip(tip, None))
                 .child(icon(ic).size_4().text_color(p.text2))
         };
-        let mut list = div().id("dlp-list").flex().flex_col().max_h(px(420.)).overflow_y_scroll().py_1();
+        let mut list = div()
+            .id("dlp-list")
+            .flex()
+            .flex_col()
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .track_scroll(&self.dlp_scroll)
+            .py_1();
         if jobs.is_empty() {
             list = list.child(
                 div()
@@ -2970,15 +3087,21 @@ impl AppView {
                                 }),
                         )
                         .when(in_progress, |d| {
-                            d.child(
-                                div()
-                                    .mt_1()
-                                    .h(px(3.))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(p.border)
-                                    .child(div().h_full().rounded_full().bg(p.accent).w(relative(j.progress.clamp(0.0, 1.0)))),
-                            )
+                            let skel = running && j.progress <= 0.0 && j.speed.is_empty();
+                            if skel {
+                                let bar = if p.dark { hsla(0., 0., 1., 0.14) } else { hsla(0., 0., 0., 0.10) };
+                                d.child(div().mt_1().h(px(4.)).w_full().rounded_full().bg(bar))
+                            } else {
+                                d.child(
+                                    div()
+                                        .mt_1()
+                                        .h(px(3.))
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(p.border)
+                                        .child(div().h_full().rounded_full().bg(p.accent).w(relative(j.progress.clamp(0.0, 1.0)))),
+                                )
+                            }
                         }),
                 );
             if paused {
@@ -3002,17 +3125,40 @@ impl AppView {
                         cx.stop_propagation();
                         reveal_in_folder(&pth, cx);
                     }));
-                    row = row.child(small_btn(SharedString::from(format!("dlp-d-{id}")), "trash-2", "Delete file").on_click(move |_, _, cx| {
+                    row = row.child(small_btn(SharedString::from(format!("dlp-d-{id}")), "trash-2", "Delete file").on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        downloads::delete_file(id, cx)
-                    }));
+                        if !crate::ui::animations_enabled() {
+                            downloads::delete_file(id, cx);
+                        } else {
+                            this.removing_dl.entry(id).or_insert((std::time::Instant::now(), true));
+                            cx.notify();
+                        }
+                    })));
                 }
-                row = row.child(small_btn(SharedString::from(format!("dlp-r-{id}")), "x", "Remove from list").on_click(move |_, _, cx| {
+                row = row.child(small_btn(SharedString::from(format!("dlp-r-{id}")), "x", "Remove from list").on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    downloads::remove(id, cx)
-                }));
+                    if !crate::ui::animations_enabled() {
+                        downloads::remove(id, cx);
+                    } else {
+                        this.removing_dl.entry(id).or_insert((std::time::Instant::now(), false));
+                        cx.notify();
+                    }
+                })));
             }
-            list = list.child(row);
+            if let Some((started, _)) = self.removing_dl.get(&id) {
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                if ms < 220.0 {
+                    let t1: f32 = (ms / 220.0).clamp(0.0, 1.0);
+                    let e1 = 1.0 - (1.0 - t1).powi(3);
+                    list = list.child(div().overflow_hidden().child(row.ml(px(-40.0 * e1)).opacity(1.0 - e1)));
+                } else {
+                    let t2: f32 = ((ms - 220.0) / 200.0).clamp(0.0, 1.0);
+                    let e2 = 1.0 - (1.0 - t2).powi(3);
+                    list = list.child(div().h(px(56.0 * (1.0 - e2))).overflow_hidden().opacity(0.));
+                }
+            } else {
+                list = list.child(row);
+            }
         }
         let footer_btn = |id: &'static str, label: &'static str| {
             div()
@@ -3080,10 +3226,24 @@ impl AppView {
                                             .pb_2()
                                             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Downloads")))
                                             .when(has_finished, |d| {
-                                                d.child(footer_btn("dlp-clear", "Clear list").on_click(|_, _, cx| downloads::clear_history(cx)))
+                                                d.child(footer_btn("dlp-clear", "Clear list").on_click(cx.listener(|this, _, _, cx| {
+                                                    if !crate::ui::animations_enabled() {
+                                                        downloads::clear_history(cx);
+                                                    } else {
+                                                        let now = std::time::Instant::now();
+                                                        if let Some(g) = cx.try_global::<downloads::Downloads>() {
+                                                            for j in g.jobs.lock().iter() {
+                                                                if !matches!(j.status, JobStatus::Running | JobStatus::Queued | JobStatus::Paused) {
+                                                                    this.removing_dl.entry(j.id).or_insert((now, false));
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                })))
                                             }),
                                     )
-                                    .child(list)
+                                    .child(crate::ui::widgets::nested_scroll_with_bar("dlp-list-wrap", &self.dlp_scroll, list, window))
                                     .child(
                                         div()
                                             .flex()
@@ -3491,16 +3651,22 @@ impl AppView {
                     .child(
                         nav_btn("back", "arrow-left")
                             .when(!can_back, |d| d.opacity(0.35))
+                            .tooltip(sidebar_tooltip("Back", Some("Alt+Left")))
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
                     .when(can_forward, |d| {
                         d.child(
                             nav_btn("forward", "arrow-right")
+                                .tooltip(sidebar_tooltip("Forward", Some("Alt+Right")))
                                 .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                         )
                     })
                     .when(roomy, |d| {
-                        d.child(nav_btn("refresh", "rotate-cw").on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
+                        d.child(
+                            nav_btn("refresh", "rotate-cw")
+                                .tooltip(sidebar_tooltip("Refresh", Some("Ctrl+R")))
+                                .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                        )
                     }),
             )
             // Native caption hit testing must leave the controls clickable.
@@ -3644,7 +3810,7 @@ impl AppView {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .child(self.render_dl_button(cx))
+                    .child(self.render_dl_button(window, cx))
                     .child(drag_gap("drag-c").w_3())
                     .child(window_controls(maximized, cx)),
             );
@@ -3821,7 +3987,7 @@ impl AppView {
     }
 
     /// The full menu, or the compact rail of the main destinations.
-    fn render_sidebar(&mut self, full: bool, in_drawer: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&mut self, full: bool, in_drawer: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let route = self.route.clone();
         let s = store::settings_snapshot();
@@ -3939,7 +4105,7 @@ impl AppView {
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |st| st.bg(row_hover))
-                    .tooltip(move |_, cx| cx.new(|_| SidebarTooltip { title: name.clone(), shortcut: None }).into())
+                    .tooltip(move |_, cx| cx.new(|_| SidebarTooltip { title: name.clone(), shortcut: None, max_w: None }).into())
                     .child(crate::ui::avatar(acc.avatar.as_deref(), px(26. * scale), &acc.name, cx))
                     .on_click(move |ev, window, cx| Self::open_signed_in_menu(acc.clone(), ev.position(), window, cx))
                     .into_any_element()
@@ -4348,23 +4514,9 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .on_hover(cx.listener(|this, hovered, _, cx| {
-                if this.sidebar_hovered != *hovered {
-                    this.sidebar_hovered = *hovered;
-                    cx.notify();
-                }
-            }))
+            .on_hover(|hovered: &bool, window, _| crate::ui::widgets::set_scroll_hover("sidebar-sb", *hovered, window))
             .child(col)
-            .when(self.sidebar_hovered, |d| {
-                d.child(
-                    div().absolute().inset_0().child(
-                        gpui_kit::component::scroll::Scrollbar::vertical(&self.sidebar_scroll)
-                            .id("sidebar-scrollbar")
-                            .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                )
-            });
+            .children(crate::ui::widgets::hover_scrollbar_overlay_with_duration("sidebar-sb", &self.sidebar_scroll, 0.25, window));
         if in_drawer {
             let drawer_bg: Hsla = if !blur {
                 if p.dark { rgb(0x181818).into() } else { p.surface }
@@ -4400,7 +4552,7 @@ impl AppView {
                 .child(header)
                 .child(scroll_area)
                 .child(footer);
-            if self.sidebar_animate {
+            if self.sidebar_animate && crate::ui::animations_enabled() {
                 panel
                     .with_animation(
                         "sidebar-expand",
@@ -4415,43 +4567,58 @@ impl AppView {
     }
 
     /// The sidebar as a slide-over (watch pages and narrow windows).
-    fn render_drawer(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if (!self.drawer_open && !self.drawer_closing) || !self.menu_is_drawer(window) {
             return None;
         }
         let p = pal(cx);
         let opening = self.drawer_open;
-        let side = self.render_sidebar(true, true, cx);
-        let scrim = div()
-            .id("drawer-scrim")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.45))
-            .when(opening, |d| {
-                d.occlude().on_click(cx.listener(|this, _, _, cx| {
-                    this.close_drawer(cx);
-                }))
-            })
-            .with_animation(
-                if opening { "drawer-scrim-in" } else { "drawer-scrim-out" },
-                Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
-                move |d, t| d.opacity(if opening { t } else { 1. - t }),
-            );
-        let drawer = div()
-            .id("drawer")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .border_r_1()
-            .border_color(p.border)
-            .shadow_2xl()
-            .occlude()
-            .child(side)
-            .with_animation(
-                if opening { "drawer-slide-in" } else { "drawer-slide-out" },
-                Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
-                move |d, t| d.left(px(if opening { -250. * (1. - t) } else { -250. * t })),
-            );
+        let side = self.render_sidebar(true, true, window, cx);
+        let anim_on = crate::ui::animations_enabled();
+        let scrim = {
+            let base = div()
+                .id("drawer-scrim")
+                .absolute()
+                .inset_0()
+                .bg(hsla(0., 0., 0., 0.45))
+                .when(opening, |d| {
+                    d.occlude().on_click(cx.listener(|this, _, _, cx| {
+                        this.close_drawer(cx);
+                    }))
+                });
+            if anim_on {
+                base.with_animation(
+                    if opening { "drawer-scrim-in" } else { "drawer-scrim-out" },
+                    Animation::new(std::time::Duration::from_millis(250)).with_easing(ease_out_quint()),
+                    move |d, t| d.opacity(if opening { t } else { 1. - t }),
+                )
+                .into_any_element()
+            } else {
+                base.opacity(if opening { 1. } else { 0. }).into_any_element()
+            }
+        };
+        let drawer = {
+            let base = div()
+                .id("drawer")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .border_r_1()
+                .border_color(p.border)
+                .shadow_2xl()
+                .occlude()
+                .child(side);
+            if anim_on {
+                base.with_animation(
+                    if opening { "drawer-slide-in" } else { "drawer-slide-out" },
+                    Animation::new(std::time::Duration::from_millis(250)).with_easing(ease_out_quint()),
+                    move |d, t| d.left(px(if opening { -250. * (1. - t) } else { -250. * t })),
+                )
+                .into_any_element()
+            } else {
+                base.left(px(if opening { 0. } else { -250. })).into_any_element()
+            }
+        };
         Some(
             div()
                 .absolute()
@@ -4798,8 +4965,9 @@ impl AppView {
                         pill("dlg-ok", None, "Create", cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             let v = this.dialog_input.read(cx).value().to_string();
                             if let Some(Dialog::TextPrompt { on_submit, .. }) = this.dialog.take() {
-                                if !v.trim().is_empty() {
-                                    on_submit(v.trim().to_string(), window, cx);
+                                let trimmed = v.trim().to_string();
+                                if !trimmed.is_empty() {
+                                    window.defer(cx, move |window, cx| on_submit(trimmed, window, cx));
                                 }
                             }
                             cx.notify();
@@ -4820,7 +4988,7 @@ impl AppView {
                     }))).child(
                         pill("dlg-ok", None, confirm.clone(), cx).bg(rgb(0xcc0000)).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             if let Some(Dialog::Confirm { on_confirm, .. }) = this.dialog.take() {
-                                on_confirm(window, cx);
+                                window.defer(cx, move |window, cx| on_confirm(window, cx));
                             }
                             cx.notify();
                         })),
@@ -4874,8 +5042,8 @@ impl AppView {
                         this.dialog = None;
                         cx.notify();
                     }))
-                    .child(
-                        div()
+                    .child({
+                        let dlg = div()
                             .id("dialog")
                             .w(px(if wide { 420. } else { 380. }))
                             .max_h(px(520.))
@@ -4885,51 +5053,88 @@ impl AppView {
                             .bg(p.surface2)
                             .shadow_2xl()
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(body)
-                            // open: fade in while rising a little
-                            .with_animation(
+                            .child(body);
+                        if crate::ui::animations_enabled() {
+                            dlg.with_animation(
                                 "dialog-in",
                                 Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
                                 |d, t| d.opacity(t).mt(px((1. - t) * 18.)),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                        } else {
+                            dlg.into_any_element()
+                        }
+                    }),
             )
             .with_priority(4)
             .into_any_element(),
         )
     }
 
-    fn render_toasts(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let accent = p.accent;
+        let blur = crate::store::settings_snapshot().sidebar_blur;
+        let solid_bg: Hsla = if p.dark { rgb(0x323232).into() } else { p.surface2 };
+        let blur_bg: Hsla = if p.dark { hsla(0., 0., 0.14, 0.72) } else { p.surface2.opacity(0.78) };
         let toasts = cx.try_global::<Toasts>().map(|t| t.items.clone()).unwrap_or_default();
         div()
             .absolute()
-            .left_4()
+            .left_0()
+            .right_0()
             .bottom_4()
             .flex()
             .flex_col()
+            .items_center()
             .gap_2()
             .children(toasts.into_iter().map(|t| {
                 let anim_id = SharedString::from(format!("toast-in-{}", t.id));
-                div()
+                let (op, sc, lift) = if crate::ui::animations_enabled() {
+                    let elapsed = t.created_at.elapsed().as_secs_f32();
+                    if elapsed < 0.18 {
+                        let raw = (elapsed / 0.18).clamp(0.0, 1.0);
+                        let u = 1.0 - (1.0 - raw).powi(3);
+                        window.on_next_frame(|w, _| w.refresh());
+                        (u, 0.70 + 0.30 * u, (1.0 - u) * -8.0)
+                    } else if elapsed < 3.80 {
+                        (1.0, 1.0, 0.0)
+                    } else if elapsed < 4.00 {
+                        let raw = ((elapsed - 3.80) / 0.20).clamp(0.0, 1.0);
+                        let u = raw * raw * raw;
+                        window.on_next_frame(|w, _| w.refresh());
+                        (1.0 - u, 1.0 - 0.30 * u, -u * 8.0)
+                    } else {
+                        (0.0, 0.70, -8.0)
+                    }
+                } else {
+                    (1.0, 1.0, 0.0)
+                };
+                let _ = anim_id;
+                let toast_pad_x = px(16. * sc);
+                let toast_pad_y = px(12. * sc);
+                let inner = div()
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_4()
-                    .px_4()
-                    .py_3()
-                    .rounded_lg()
-                    .bg(rgb(0x323232))
-                    .text_sm()
-                    .text_color(white())
-                    .shadow_lg()
+                    .px(toast_pad_x)
+                    .py(toast_pad_y)
+                    .text_size(px(14. * (0.85 + 0.15 * sc)))
+                    .text_color(p.text)
                     .child(t.text.clone())
                     .when_some(t.action.clone(), |d, (label, f)| {
                         let id = t.id;
                         d.child(
                             div()
                                 .id(SharedString::from(format!("toast-{id}")))
-                                .text_color(rgb(0x3ea6ff))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .text_color(accent)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
+                                .hover(|s| s.bg(hsla(0., 0., 1., 0.14)))
+                                .active(|s| s.bg(hsla(0., 0., 1., 0.24)))
                                 .child(label)
                                 .on_click(move |_, window, cx| {
                                     f(window, cx);
@@ -4942,21 +5147,33 @@ impl AppView {
                         let id = t.id;
                         div()
                             .id(SharedString::from(format!("toast-{id}-{i}")))
-                            .text_color(rgb(0x3ea6ff))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .text_color(accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(|s| s.bg(hsla(0., 0., 1., 0.14)))
+                            .active(|s| s.bg(hsla(0., 0., 1., 0.24)))
                             .child(label)
                             .on_click(move |_, window, cx| {
                                 f(window, cx);
                                 cx.default_global::<Toasts>().items.retain(|x| x.id != id);
                                 cx.refresh_windows();
                             })
-                    }))
-                .with_animation(
-                    anim_id,
-                    Animation::new(std::time::Duration::from_millis(240)).with_easing(ease_out_quint()),
-                    |d, t| d.opacity(t).ml(px((1. - t) * -24.)),
-                )
+                    }));
+                let toast_el = div()
+                    .relative()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(8.), blur_bg)))
+                    .when(!blur, |d| d.bg(solid_bg))
+                    .shadow_lg()
+                    .child(inner);
+                toast_el
+                    .opacity(op)
+                    .mb(px(lift))
+                    .into_any_element()
             }))
     }
 }
@@ -5017,9 +5234,8 @@ impl Render for AppView {
         let fullscreen = ui.fullscreen && (is_watch || is_shorts);
         let amb_watch = is_watch
             && crate::ui::pages::watch::ambilight_active(&s, s.theater_mode, fullscreen, music_on, in_pip, audio_only);
-        let tab_bar_h = if tab_bar_open { TAB_BAR_HEIGHT } else { 0.0 };
         let incognito_h = if crate::incognito::active() { 30.0 } else { 0.0 };
-        let header_inset = if amb_watch { px(56.0 + tab_bar_h + incognito_h) } else { px(0.0) };
+        let header_inset = if amb_watch { px(56.0 + incognito_h) } else { px(0.0) };
         if ui.viewport != vp || ui.shorts != is_shorts || ui.tab_bar_open != tab_bar_open || ui.drawer_open != drawer_open || ui.header_inset != header_inset {
             let ui = cx.global_mut::<UiState>();
             ui.viewport = vp;
@@ -5039,7 +5255,7 @@ impl Render for AppView {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .line_height(relative(1.25))
+            .line_height(relative(1.32))
             .font_family(crate::ui::APP_FONT)
             .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
             .on_key_down(cx.listener(Self::on_key))
@@ -5123,7 +5339,7 @@ impl Render for AppView {
                 // on watch pages and very narrow windows the menu is only the drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), false, cx))
+                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), false, window, cx))
             };
             let incognito_banner = crate::incognito::active().then(|| {
                 div()
@@ -5176,7 +5392,6 @@ impl Render for AppView {
                             .flex()
                             .flex_col()
                             .child(self.render_topbar(true, false, window, cx))
-                            .children(self.render_tabs(true, cx))
                             .children(incognito_banner),
                     );
                 if super::music::on(cx) && !is_shorts {
@@ -5192,7 +5407,6 @@ impl Render for AppView {
                     .h_full()
                     .bg(p.bg)
                     .child(self.render_topbar(false, sidebar_visible, window, cx))
-                    .children(self.render_tabs(false, cx))
                     .children(incognito_banner)
                     .child(page_area.flex_1().min_h_0().w_full());
                 if super::music::on(cx) && !is_shorts {
@@ -5214,10 +5428,84 @@ impl Render for AppView {
                 self.mini_geom = clamp_mini(self.mini_geom, ratio, vp.width.into(), vp.height.into());
             }
             root = root.children(self.render_mini_player(cx)).children(self.render_mini_drag(cx));
+            let dock_bottom = if super::music::on(cx) && !is_shorts { px(84.) } else { px(16.) };
+            root = root.children(self.render_tabs(dock_bottom, cx).map(|el| deferred(el).with_priority(3)));
             // deferred: drawn above the player, which `Shell` draws over this view
             root = root.children(self.render_drawer(window, cx).map(deferred));
         }
-        root = root.children(self.render_dl_panel(cx));
+        root = root.children(self.render_dl_panel(window, cx));
+        if store::settings_snapshot().dev_mode {
+            let vp = window.viewport_size();
+            let s = store::settings_snapshot();
+            let ui = cx.global::<UiState>();
+            let pl = crate::player::controller::player(cx).read(cx);
+            let vid = pl.video.as_ref().map(|v| v.id.clone()).unwrap_or_else(|| "-".into());
+            let caps = pl.streams.as_ref().map(|st| st.captions.len()).unwrap_or(0);
+            let amb_active = crate::ui::pages::watch::ambilight_active(
+                &s,
+                s.theater_mode,
+                ui.fullscreen,
+                crate::ui::music::on(cx),
+                pl.in_pip,
+                pl.audio_only,
+            );
+            let amb_has_frame = pl.ambient_frame.is_some();
+            let rpc = crate::discord_rpc::status_summary();
+            let lines = vec![
+                format!("viewport: {:.0}x{:.0}  blur: {}  anim: {}", f32::from(vp.width), f32::from(vp.height), s.sidebar_blur, s.animations),
+                format!("route: {:?}  theater: {}  fs: {}  pip: {}", self.route, s.theater_mode, ui.fullscreen, pl.in_pip),
+                format!("player: {}  {:.1}/{:.1}s  paused: {}  eof: {}  {}p  cc: {}", vid, pl.time, pl.duration, pl.paused, pl.eof, pl.current_height(), caps),
+                format!("ambilight: on={} active={} frame={} op={}% blur={}% spread={} fade={} layout={}", s.ambilight, amb_active, amb_has_frame, s.ambilight_opacity, s.ambilight_blur, s.ambilight_spread, s.ambilight_fade, s.ambilight_layouts),
+                format!("discord_rpc: enabled={}  status={}", s.discord_rpc, rpc),
+            ];
+            let report = lines.join("\n");
+            root = root.child(
+                deferred(
+                    div()
+                        .id("dev-hud")
+                        .absolute()
+                        .left_3()
+                        .bottom_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(hsla(0., 0., 0.06, 0.86))
+                        .border_1()
+                        .border_color(hsla(0., 0., 1., 0.16))
+                        .text_xs()
+                        .text_color(hsla(0., 0., 0.92, 1.))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .mb_0p5()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child("DEV DIAGNOSTICS"))
+                                .child(
+                                    div()
+                                        .id("dev-hud-copy")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(hsla(0., 0., 1., 0.12))
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.22)))
+                                        .child("Copy")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(report.clone()));
+                                            toast(cx, "Diagnostics copied");
+                                        }),
+                                ),
+                        )
+                        .children(lines.into_iter().map(|l| div().child(l))),
+                )
+                .with_priority(5),
+            );
+        }
         if let Some((id, _, cur, true)) = self.tab_drag {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
                 let route = if idx == self.active_tab { self.route.clone() } else { self.tabs[idx].route.clone() };
@@ -5258,7 +5546,7 @@ impl Render for AppView {
                 );
             }
         }
-        root = root.children(self.render_menu(window, cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
+        root = root.children(self.render_menu(window, cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(window, cx)).with_priority(5));
         root
     }
 }
@@ -5340,6 +5628,8 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
 fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
     let p = pal(cx);
     let btn = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {
+        let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+        let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
         div()
             .id(id)
             .flex()
@@ -5353,7 +5643,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .window_control_area(area)
             .child(control_rect(area))
             .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
-            .when(!close, move |d| d.hover(move |s| s.bg(p.hover)))
+            .when(!close, move |d| d.hover(move |s| s.bg(hover_bg)).active(move |s| s.bg(active_bg)))
             .child(icon(icon_name).size_4().text_color(p.text))
             // Handle the click ourselves too: Windows only routes it to the caption button
             // when its hit test caught up with the cursor, which isn't always the case.
@@ -5749,7 +6039,7 @@ pub(crate) fn menu_element(window: &Window, cx: &App) -> Option<AnyElement> {
                     .when(!blur, |d| d.bg(p.surface2).border_1().border_color(p.border))
                     .shadow_xl()
                     .on_mouse_down_out(|_, _, cx| {
-                        let tag = cx.try_global::<MenuTag>().and_then(|t| t.0);
+                        let tag = cx.try_global::<MenuTag>().and_then(|t| t.0.clone());
                         if let Some(t) = tag {
                             cx.set_global(MenuClosedAt(Some((t, std::time::Instant::now()))));
                         }

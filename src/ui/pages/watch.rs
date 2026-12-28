@@ -10,7 +10,6 @@ use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -60,7 +59,18 @@ pub fn ambilight_active(
 }
 
 fn reply_line_color(p: Pal) -> Hsla {
-    if p.dark { hsla(0., 0., 1., 0.55) } else { hsla(0., 0., 0.55, 0.7) }
+    if p.dark { rgb(0x555555).into() } else { rgb(0xbcbcbc).into() }
+}
+
+fn queue_thumb_width(up_next_w: u32) -> u32 {
+    up_next_w.saturating_sub(24)
+}
+
+fn queue_height_bounds(thumb_w: u32) -> (f32, f32) {
+    let min_h = store::DEFAULT_QUEUE_PANEL_HEIGHT;
+    let row_h = (thumb_w * 9 / 16) as f32 + 12.0;
+    let max_h = (row_h * 8.0).clamp(min_h, store::MAX_QUEUE_PANEL_HEIGHT);
+    (min_h, max_h)
 }
 
 fn push_measured_or_skip(
@@ -132,27 +142,6 @@ fn watch_action_colors(amb_on: bool, p: &Pal) -> (Hsla, Hsla, Hsla) {
     (idle, hover, active)
 }
 
-/// Computes an overscanned `[start..end)` item range around the visible scroll viewport.
-fn visible_window(
-    total: usize,
-    scroll_y: f32,
-    list_top: f32,
-    vp_h: f32,
-    row_h: f32,
-    buffer_above: f32,
-    buffer_below: f32,
-    min_items: usize,
-) -> (usize, usize) {
-    if total == 0 || row_h <= 0.0 {
-        return (0, total);
-    }
-    let rel_top = (scroll_y - list_top - buffer_above).max(0.0);
-    let rel_bot = (scroll_y - list_top + vp_h + buffer_below).max(0.0);
-    let start = ((rel_top / row_h).floor() as usize).min(total);
-    let end = ((rel_bot / row_h).ceil() as usize).max(start + min_items).min(total);
-    (start, end)
-}
-
 /// Isolated Ambilight glow view so WatchPage never re-renders on every ambient tick.
 struct AmbilightView {
     player: Entity<Player>,
@@ -179,10 +168,68 @@ impl Render for AmbilightView {
             && !pl.window_hidden
             && !pl.window_ambient_hidden;
         let frame = active.then(|| pl.ambient_frame.clone()).flatten();
+        let Some(frame) = frame else {
+            return div();
+        };
+        let p = pal(cx);
         let op = (s.ambilight_opacity as f32 / 100.0).clamp(0.2, 1.0);
-        div().size_full().opacity(op).when_some(frame, |d, f| {
-            d.child(img(f).size_full().object_fit(ObjectFit::Fill))
-        })
+        let bg_clear = p.bg.opacity(0.0);
+        div()
+            .relative()
+            .size_full()
+            .child(img(frame).size_full().object_fit(ObjectFit::Fill).opacity(op))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(relative(0.38))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(bg_clear, 0.),
+                        linear_color_stop(p.bg, 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(relative(0.18))
+                    .bg(linear_gradient(
+                        0.,
+                        linear_color_stop(bg_clear, 0.),
+                        linear_color_stop(p.bg, 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(0.18))
+                    .bg(linear_gradient(
+                        270.,
+                        linear_color_stop(bg_clear, 0.),
+                        linear_color_stop(p.bg, 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(relative(0.18))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(bg_clear, 0.),
+                        linear_color_stop(p.bg, 1.),
+                    )),
+            )
     }
 }
 
@@ -221,6 +268,17 @@ pub struct WatchPage {
     queue_scrolled_to: Option<usize>,
     queue_scroll_pending: bool,
     queue_collapsed: bool,
+    queue_resize_drag: Option<(Pixels, f32)>,
+    queue_height_live: Option<f32>,
+    queue_title_hover: bool,
+    queue_title_scroll: f32,
+    queue_title_at: std::time::Instant,
+    queue_title_vp_w: std::rc::Rc<std::cell::Cell<f32>>,
+    queue_title_text_w: std::rc::Rc<std::cell::Cell<f32>>,
+    share_copied_at: Option<std::time::Instant>,
+    chapters_scroll: ScrollHandle,
+    music_queue_scroll: ScrollHandle,
+    votes_pending: bool,
     chat: Option<LiveChat>,
     fullscreen_chat: bool,
     /// repaints the chapters panel when playback moves into another chapter
@@ -311,10 +369,11 @@ impl WatchPage {
             playlist_id,
             info: Load::Loading,
             votes: None,
+            votes_pending: store::settings_snapshot().ryd,
             counted_rating: 0,
             rating_pop: (0, 0),
             desc_expanded: false,
-            comments: None,
+            comments: if store::settings_snapshot().hide_comments { None } else { Some(Load::Loading) },
             comments_more_loading: false,
             comments_generation: 0,
             comment_draft: None,
@@ -331,6 +390,16 @@ impl WatchPage {
             queue_scrolled_to,
             queue_scroll_pending: false,
             queue_collapsed: false,
+            queue_resize_drag: None,
+            queue_height_live: None,
+            queue_title_hover: false,
+            queue_title_scroll: 0.0,
+            queue_title_at: std::time::Instant::now(),
+            queue_title_vp_w: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            queue_title_text_w: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            share_copied_at: None,
+            chapters_scroll: ScrollHandle::new(),
+            music_queue_scroll: ScrollHandle::new(),
             chat: None,
             fullscreen_chat: false,
             chapters_ticker: None,
@@ -627,7 +696,7 @@ impl WatchPage {
                     }
                 })))
             });
-        panel = panel.child(nested_scroll("chat-wrap", list)).child(input_row);
+        panel = panel.child(nested_scroll_with_bar("chat-wrap", &chat.scroll, list, window)).child(input_row);
         Some(panel.into_any_element())
     }
 
@@ -636,16 +705,29 @@ impl WatchPage {
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
         self.counted_rating = store::rating(&self.id);
         if store::settings_snapshot().ryd {
+            self.votes_pending = true;
             let rating_id = id.clone();
             cx.spawn(async move |this, cx| {
                 let votes = blocking(move || services::ryd_votes(&rating_id).ok()).await;
                 let _ = this.update(cx, |this, cx| {
+                    this.votes_pending = false;
                     if store::settings_snapshot().ryd {
                         this.votes = votes;
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.votes_pending {
+                        this.votes_pending = false;
                         cx.notify();
                     }
                 });
             }).detach();
+        } else {
+            self.votes_pending = false;
         }
         cx.spawn(async move |this, cx| {
             let info = blocking(move || innertube::watch_page(&id, pid.as_deref())).await;
@@ -747,11 +829,6 @@ impl WatchPage {
             return;
         }
         let next = playing.autoplay_next.clone().filter(|_| s.autoplay_next);
-        if next.is_none() && s.exit_fullscreen_at_end && cx.global::<UiState>().fullscreen {
-            if let Some(w) = crate::ui::pip::main_window(cx) {
-                let _ = w.update(cx, |_, window, cx| crate::ui::app::exit_fullscreen(window, cx));
-            }
-        }
         if !s.autoplay_next {
             return;
         }
@@ -908,7 +985,7 @@ impl WatchPage {
 
     // ───── sections ─────
 
-    fn render_info(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
+    fn render_info(&mut self, w: &WatchInfo, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
         let subscribed = store::is_subscribed(&w.channel.id);
@@ -958,6 +1035,8 @@ impl WatchPage {
                     None,
                     false,
                 )
+                .self_start()
+                .max_w_full()
                 .font_family("Oswald")
                 .text_xl()
                 .font_weight(FontWeight::MEDIUM),
@@ -1108,32 +1187,101 @@ impl WatchPage {
                                             ),
                                     ),
                             )
-                            .child(
-                                pill("w-share", Some("share-2"), "", cx)
+                            .child({
+                                let (share_op, check_op) = if let Some(at) = self.share_copied_at {
+                                    let elapsed = at.elapsed().as_secs_f32();
+                                    if elapsed >= 1.0 {
+                                        self.share_copied_at = None;
+                                        (1.0_f32, 0.0_f32)
+                                    } else {
+                                        if crate::ui::animations_enabled() {
+                                            window.on_next_frame(|w, _| w.refresh());
+                                        }
+                                        if elapsed < 0.16 {
+                                            let u = elapsed / 0.16;
+                                            (1.0 - u, u)
+                                        } else if elapsed < 0.84 {
+                                            (0.0, 1.0)
+                                        } else {
+                                            let u = (elapsed - 0.84) / 0.16;
+                                            (u, 1.0 - u)
+                                        }
+                                    }
+                                } else {
+                                    (1.0_f32, 0.0_f32)
+                                };
+                                pill("w-share", None, "", cx)
+                                    .relative()
                                     .w_9()
                                     .px_0()
                                     .justify_center()
                                     .bg(btn_bg)
                                     .hover(move |st| st.bg(btn_hover))
                                     .active(move |st| st.bg(btn_active))
-                                    .tooltip(|window, cx| Tooltip::new(translate("Share")).build(window, cx))
-                                    .on_click(move |_, _, cx| {
-                                        copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx)
-                                    }),
-                            )
-                            .child(
+                                    .tooltip(crate::ui::app::text_tooltip(translate("Share")))
+                                    .child(
+                                        icon("share-2")
+                                            .size_5()
+                                            .text_color(p.text)
+                                            .opacity(share_op),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(check_op)
+                                            .child(icon("check").size_5().text_color(p.text)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx);
+                                        this.share_copied_at = Some(std::time::Instant::now());
+                                        cx.notify();
+                                    }))
+                            })
+                            .child({
+                                let pending = crate::downloads::has_pending_start(cx);
+                                let pulse = crate::downloads::pulse_progress(window, pending);
+                                let pulse_wave = pulse.map(|t| (t * std::f32::consts::PI).sin()).unwrap_or(0.0);
                                 pill("w-dl", Some("download"), "", cx)
+                                    .relative()
                                     .w_9()
                                     .px_0()
                                     .justify_center()
                                     .bg(btn_bg)
+                                    .when_some(pulse, |d, t| {
+                                        let dot_sz = px(7. + 3. * pulse_wave);
+                                        let halo_sz = px(7. + 12. * t);
+                                        let halo_off = (halo_sz - px(7.)) * 0.5;
+                                        let dot_off = (dot_sz - px(7.)) * 0.5;
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.) - halo_off)
+                                                .right(px(3.) - halo_off)
+                                                .size(halo_sz)
+                                                .rounded_full()
+                                                .bg(p.accent.opacity(0.5 * (1.0 - t))),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.) - dot_off)
+                                                .right(px(3.) - dot_off)
+                                                .size(dot_sz)
+                                                .rounded_full()
+                                                .bg(p.accent),
+                                        )
+                                    })
                                     .hover(move |st| st.bg(btn_hover))
                                     .active(move |st| st.bg(btn_active))
-                                    .tooltip(|window, cx| Tooltip::new(translate("Download")).build(window, cx))
+                                    .tooltip(crate::ui::app::text_tooltip(translate("Download")))
                                     .on_click(move |ev, window, cx| {
                                         crate::ui::download_menu::open(ev.position(), v_dl.clone(), window, cx);
-                                    }),
-                            )
+                                    })
+                            })
                             .child(
                                 pill("w-save", Some("bookmark"), "", cx)
                                     .w_9()
@@ -1142,7 +1290,7 @@ impl WatchPage {
                                     .bg(btn_bg)
                                     .hover(move |st| st.bg(btn_hover))
                                     .active(move |st| st.bg(btn_active))
-                                    .tooltip(|window, cx| Tooltip::new(translate("Save")).build(window, cx))
+                                    .tooltip(crate::ui::app::text_tooltip(translate("Save")))
                                     .on_click(move |_, window, cx| {
                                         crate::ui::app::open_save_dialog(v_save.clone(), window, cx)
                                     }),
@@ -1441,7 +1589,6 @@ impl WatchPage {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
-                                    .when(c.is_creator, |d| d.px_2().rounded_full().bg(p.hover))
                                     .text_color(p.text)
                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("ca-txt-{}", c.id)), c.author.clone()))
                                     .on_click(move |_, window, cx| {
@@ -1470,53 +1617,49 @@ impl WatchPage {
                                     && !(if c.actions.liked { &c.actions.unlike } else { &c.actions.like }).is_empty();
                                 let comment = c.clone();
                                 div().id(SharedString::from(format!("comment-like-{}", c.id)))
-                                    .flex().items_center().gap_1().p_1().rounded_md()
-                                    .child(icon("thumbs-up").size_4().text_color(if c.actions.liked { p.link } else { p.text2 }))
+                                    .flex().items_center().gap_1().py_1().pr_1p5().pl_0().rounded_md()
+                                    .child(icon("thumbs-up").size_4().text_color(if c.actions.liked { p.accent } else { p.text2 }))
                                     .child(c.likes.clone())
                                     .when(can_react, |button| button.cursor_pointer().hover(move |s| s.bg(p.hover))
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_comment_like(comment.clone(), cx))))
                             })
-                            .child(icon("thumbs-down").size_4().text_color(p.text2))
                             .when_some(c.actions.reply.clone().filter(|_| self.comment_account().is_some()), |d, params| {
                                 let id = c.id.clone();
                                 d.child(pill(SharedString::from(format!("comment-reply-{}", id)), None, "Reply", cx)
                                     .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(Some(id.clone()), params.clone(), window, cx))))
+                            })
+                            .when_some(token.filter(|_| !is_reply), |d, tok| {
+                                let open = replies.is_some();
+                                let cid2 = cid.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("cr-btn-{}", c.id)))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.accent)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.accent.opacity(0.15)))
+                                        .active(move |s| s.bg(p.accent.opacity(0.25)))
+                                        .child(icon(if open { "chevron-up" } else { "chevron-down" }).size_3p5().text_color(p.accent))
+                                        .child(reply_count_label(&c.reply_count))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.replies.contains_key(&cid2) {
+                                                this.replies.remove(&cid2);
+                                                cx.notify();
+                                            } else {
+                                                this.load_replies(cid2.clone(), tok.clone(), cx);
+                                            }
+                                        })),
+                                )
                             }),
                     )
-                    .children(self.comment_editor(Some(&c.id), cx))
-                    .when_some(token.filter(|_| !is_reply), |d, tok| {
-                        let open = replies.is_some();
-                        let cid2 = cid.clone();
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("cr-btn-{}", c.id)))
-                                .flex()
-                                // as wide as its text (it stretched across the column)
-                                .self_start()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.link)
-                                .cursor_pointer()
-                                // youtube.com tints its replies button blue on hover and press
-                                .hover(move |s| s.bg(p.link.opacity(0.15)))
-                                .active(move |s| s.bg(p.link.opacity(0.25)))
-                                .child(icon(if open { "chevron-up" } else { "chevron-down" }).size_4().text_color(p.link))
-                                .child(reply_count_label(&c.reply_count))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.replies.contains_key(&cid2) {
-                                        this.replies.remove(&cid2);
-                                        cx.notify();
-                                    } else {
-                                        this.load_replies(cid2.clone(), tok.clone(), cx);
-                                    }
-                                })),
-                        )
-                    }),
+                    .children(self.comment_editor(Some(&c.id), cx)),
             )
             .into_any_element();
         if let Some(r) = replies {
@@ -1543,9 +1686,14 @@ impl WatchPage {
                         col = col.child(thread_branch(
                             div()
                                 .id(SharedString::from(format!("cr-more-{cid}")))
+                                .self_start()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
                                 .text_sm()
-                                .text_color(p.link)
+                                .text_color(p.accent)
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(p.accent.opacity(0.15)))
                                 .child(translate("Show more replies"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.load_replies(cid3.clone(), tok.clone(), cx)))
                                 .into_any_element(),
@@ -1772,7 +1920,7 @@ impl WatchPage {
 
     /// YouTube's "In this video" panel: every chapter, the one playing marked,
     /// each a click away.
-    fn render_chapters_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_chapters_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (chapters, now) = {
             let r = player(cx).read(cx);
             (r.chapters.clone(), r.time)
@@ -1803,7 +1951,15 @@ impl WatchPage {
         let row_hover = if p.dark { hsla(0., 0., 0., 0.25) } else { hsla(0., 0., 0., 0.08) };
         let row_active = if p.dark { hsla(0., 0., 0., 0.32) } else { hsla(0., 0., 0., 0.12) };
         let radius = rems(0.375 * thumbnail_corner_scale());
-        let mut list = div().id("chapters-list").flex().flex_col().gap_1().max_h(px(480.)).overflow_y_scroll().py_1();
+        let mut list = div()
+            .id("chapters-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .track_scroll(&self.chapters_scroll)
+            .py_1();
         for (i, c) in chapters.iter().enumerate() {
             let t = c.start;
             let active = current == Some(i);
@@ -1881,7 +2037,7 @@ impl WatchPage {
                             cx.refresh_windows();
                         })),
                 )
-                .child(nested_scroll("chapters-wrap", list))
+                .child(nested_scroll_with_bar("chapters-wrap", &self.chapters_scroll, list, window))
                 .into_any_element(),
         )
     }
@@ -1901,11 +2057,18 @@ impl WatchPage {
             .info
             .ready()
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
-            .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| pl.read(cx).queue_title.clone())
+            .or_else(|| self.local_playlist.as_ref().map(|l| l.1.clone()).filter(|t| !t.trim().is_empty()))
             .unwrap_or_else(|| translate("Queue").into());
-        let width = store::settings_snapshot().up_next_thumbnail_width;
+        let width = queue_thumb_width(store::settings_snapshot().up_next_thumbnail_width);
         let thumb_size = size(px(width as f32), px((width * 9 / 16) as f32));
-        let mut list = div().id("queue-list").flex().flex_col().gap_1().max_h(px(400.)).overflow_y_scroll().track_scroll(&self.queue_scroll);
+        let (min_h, max_h) = queue_height_bounds(width);
+        let panel_h = self
+            .queue_height_live
+            .unwrap_or_else(|| store::settings_snapshot().queue_panel_height)
+            .clamp(min_h, max_h);
+        let mut list = div().id("queue-list").flex().flex_col().gap_1().max_h(px(panel_h)).overflow_y_scroll().track_scroll(&self.queue_scroll);
         // Wait for the first layout pass before calling scroll_to_top_of_item;
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
@@ -1929,17 +2092,7 @@ impl WatchPage {
         let row_hover = Some(if p.dark { hsla(0., 0., 0., 0.25) } else { hsla(0., 0., 0., 0.08) });
         let queue_len = queue.len();
         if !collapsed {
-            let row_h = (width * 9 / 16) as f32 + 12.0;
-            let (start, end) = if queue_len > 8 && !matches!(scroll_action, QueueScrollAction::ScrollTo(_)) {
-                let q_y = (-f32::from(self.queue_scroll.offset().y)).max(0.0);
-                visible_window(queue_len, q_y, 0.0, 400.0, row_h, 120.0, 160.0, 6)
-            } else {
-                (0, queue_len)
-            };
-            if start > 0 {
-                list = list.child(div().h(px(start as f32 * row_h)));
-            }
-            for i in start..end {
+            for i in 0..queue_len {
                 let v = &queue[i];
                 let plc = pl.clone();
                 let page = cx.entity().downgrade();
@@ -1977,36 +2130,59 @@ impl WatchPage {
                         .items_center()
                         .gap_1()
                         .px_1()
-                        .child(div().w_4().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
-                        .child(compact_row_with_hover(
-                            v,
-                            thumb_size,
-                            false,
-                            row_hover,
-                            false,
-                            Some(Arc::new(move |_, cx: &mut App| {
-                                let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
-                                plc.update(cx, |p, cx| {
-                                    if let Some(y) = y {
-                                        p.save_queue_scroll(y);
-                                    }
-                                    p.play_queue_index(i, cx);
-                                });
-                            })),
-                            extra,
-                            cx,
-                        )),
+                        .child(div().w_4().flex_none().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
+                        .child(
+                            div().flex_1().min_w_0().child(compact_row_with_hover(
+                                v,
+                                thumb_size,
+                                false,
+                                row_hover,
+                                false,
+                                Some(Arc::new(move |_, cx: &mut App| {
+                                    let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
+                                    plc.update(cx, |p, cx| {
+                                        if let Some(y) = y {
+                                            p.save_queue_scroll(y);
+                                        }
+                                        p.play_queue_index(i, cx);
+                                    });
+                                })),
+                                extra,
+                                cx,
+                            )),
+                        ),
                 );
-            }
-            if end < queue_len {
-                list = list.child(div().h(px((queue_len - end) as f32 * row_h)));
             }
         }
         let plc2 = pl.clone();
-        let plc4 = pl.clone();
         let plc5 = pl.clone();
-        let loop_queue = pl.read(cx).loop_queue;
+        let (queue_loop, shuffled) = {
+            let r = pl.read(cx);
+            (r.queue_loop, r.queue_unshuffled.is_some())
+        };
         let panel_bg = if p.dark { hsla(0., 0., 0.36, 0.5) } else { hsla(0., 0., 0.92, 0.5) };
+        let title_overflow = (self.queue_title_text_w.get() - self.queue_title_vp_w.get()).max(0.0);
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.queue_title_at).as_secs_f32().clamp(0.0, 0.1);
+        self.queue_title_at = now;
+        let title_target = if self.queue_title_hover { title_overflow } else { 0.0 };
+        if !crate::ui::animations_enabled() {
+            self.queue_title_scroll = 0.0;
+        } else if (self.queue_title_scroll - title_target).abs() > 0.5 {
+            let speed = if self.queue_title_hover { 38.0 } else { 90.0 };
+            let step = speed * dt;
+            if self.queue_title_scroll < title_target {
+                self.queue_title_scroll = (self.queue_title_scroll + step).min(title_target);
+            } else {
+                self.queue_title_scroll = (self.queue_title_scroll - step).max(title_target);
+            }
+            window.on_next_frame(|w, _| w.refresh());
+        } else {
+            self.queue_title_scroll = title_target;
+        }
+        let title_scroll = self.queue_title_scroll.clamp(0.0, title_overflow);
+        let vp_w_cell = self.queue_title_vp_w.clone();
+        let text_w_cell = self.queue_title_text_w.clone();
         Some(
             div()
                 .flex()
@@ -2027,53 +2203,130 @@ impl WatchPage {
                         .when(!collapsed, |d| d.rounded_t_xl())
                         .gap_2()
                         .child(
-                            // a long title is cut short so the buttons stay in the panel
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(selectable_text("queue-title", title).text_sm().font_weight(FontWeight::BOLD).text_color(p.text).truncate())
+                                .child(
+                                    div()
+                                        .id("queue-title")
+                                        .relative()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .on_hover(cx.listener(|this, h: &bool, window, cx| {
+                                            if this.queue_title_hover != *h {
+                                                this.queue_title_hover = *h;
+                                                this.queue_title_at = std::time::Instant::now();
+                                                window.refresh();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            canvas(
+                                                move |b, _, _| vp_w_cell.set(f32::from(b.size.width)),
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .size_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .w_auto()
+                                                .ml(px(-title_scroll))
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .flex_none()
+                                                        .whitespace_nowrap()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.text)
+                                                        .child(
+                                                            canvas(
+                                                                move |b, _, _| text_w_cell.set(f32::from(b.size.width)),
+                                                                |_, _, _, _| {},
+                                                            )
+                                                            .absolute()
+                                                            .size_full(),
+                                                        )
+                                                        .child(title),
+                                                ),
+                                        ),
+                                )
                                 .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue.len()))),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_none()
-                                .child(
-                                    icon_button("q-loop", "repeat", cx)
-                                        .when(loop_queue, |b| b.text_color(p.accent))
-                                        .tooltip(|window, cx| Tooltip::new(translate("Loop playlist")).build(window, cx))
+                                .child({
+                                    use crate::player::controller::QueueLoop;
+                                    let (loop_icon, loop_color, loop_tip) = match queue_loop {
+                                        QueueLoop::Off => ("repeat-off", p.text, "Loop playlist: Off"),
+                                        QueueLoop::Once => ("repeat", p.accent, "Loop playlist: Once"),
+                                        QueueLoop::All => ("repeat", p.accent, "Loop playlist: Forever"),
+                                    };
+                                    let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+                                    let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
+                                    div()
+                                        .id("q-loop")
+                                        .relative()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size_10()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .active(move |s| s.bg(active_bg))
+                                        .tooltip(crate::ui::app::text_tooltip(translate(loop_tip)))
+                                        .child(icon(loop_icon).text_color(loop_color))
+                                        .when(queue_loop == QueueLoop::Once, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(5.))
+                                                    .right(px(5.))
+                                                    .text_size(px(9.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.accent)
+                                                    .child("1"),
+                                            )
+                                        })
                                         .on_click(move |_, _, cx| {
-                                            plc5.update(cx, |p, cx| p.toggle_loop_queue(cx));
-                                        }),
-                                )
-                                .child(icon_button("q-shuffle", "shuffle", cx).on_click(move |_, _, cx| {
-                                    plc2.update(cx, |p, cx| p.shuffle_queue(cx));
-                                }))
-                                .child(
-                                    icon_button("q-rm-watched", "list-x", cx)
-                                        .tooltip(|window, cx| Tooltip::new(translate("Remove watched")).build(window, cx))
+                                            plc5.update(cx, |p, cx| p.cycle_loop_queue(cx));
+                                        })
+                                })
+                                .child({
+                                    let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+                                    let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
+                                    div()
+                                        .id("q-shuffle")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size_10()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .active(move |s| s.bg(active_bg))
+                                        .tooltip(crate::ui::app::text_tooltip(translate(if shuffled {
+                                            "Unshuffle playlist"
+                                        } else {
+                                            "Shuffle playlist"
+                                        })))
+                                        .child(icon("shuffle").text_color(if shuffled { p.accent } else { p.text }))
                                         .on_click(move |_, _, cx| {
-                                            // the history table can be large: read it off the UI thread
-                                            let plc = plc4.clone();
-                                            cx.spawn(async move |cx| {
-                                                let watched = crate::ui::blocking(move || store::watched_ids()).await;
-                                                let _ = cx.update(|cx| {
-                                                    let n = plc.update(cx, |p, cx| p.remove_watched(&watched, cx));
-                                                    if n == 0 {
-                                                        toast(cx, translate("No watched videos in the queue"));
-                                                    } else {
-                                                        toast(cx, tf!("Removed {0} watched videos", n));
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        }),
-                                )
+                                            plc2.update(cx, |p, cx| p.shuffle_queue(cx));
+                                        })
+                                })
                                 .child(
                                     icon_button("q-toggle", if collapsed { "chevron-down" } else { "chevron-up" }, cx)
-                                        .tooltip(move |window, cx| Tooltip::new(translate(if collapsed { "Show queue" } else { "Hide queue" })).build(window, cx))
+                                        .tooltip(crate::ui::app::text_tooltip(translate(if collapsed { "Show queue" } else { "Hide queue" })))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.queue_collapsed ^= true;
                                             cx.notify();
@@ -2081,14 +2334,86 @@ impl WatchPage {
                                 ),
                         ),
                 )
-                .when(!collapsed, |d| d.child(nested_scroll("queue-wrap", list)))
+                .when(!collapsed, |d| {
+                    d.child(nested_scroll_with_bar("queue-wrap", &self.queue_scroll, list, window)).child(
+                        div()
+                            .id("queue-resize-handle")
+                            .w_full()
+                            .h(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::ResizeUpDown)
+                            .group("qresize")
+                            .child(
+                                div()
+                                    .w(px(36.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(p.text2.opacity(0.35))
+                                    .group_hover("qresize", move |s| s.bg(p.text2.opacity(0.75))),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.queue_resize_drag = Some((ev.position.y, panel_h));
+                                    this.queue_height_live = Some(panel_h);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                })
                 .into_any_element(),
+        )
+    }
+
+    fn render_queue_resize_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.queue_resize_drag?;
+        Some(
+            deferred(
+                div()
+                    .id("queue-resize-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        let Some((start_y, start_h)) = this.queue_resize_drag else { return };
+                        let (min_h, max_h) = queue_height_bounds(queue_thumb_width(store::settings_snapshot().up_next_thumbnail_width));
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            if let Some(h) = this.queue_height_live.take() {
+                                let clamped = h.clamp(min_h, max_h);
+                                store::update_settings(|s| s.queue_panel_height = clamped);
+                            }
+                            this.queue_resize_drag = None;
+                            cx.notify();
+                            return;
+                        }
+                        let dy: f32 = (ev.position.y - start_y).into();
+                        this.queue_height_live = Some((start_h + dy).clamp(min_h, max_h));
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            let (min_h, max_h) = queue_height_bounds(queue_thumb_width(store::settings_snapshot().up_next_thumbnail_width));
+                            if let Some(h) = this.queue_height_live.take() {
+                                let clamped = h.clamp(min_h, max_h);
+                                store::update_settings(|s| s.queue_panel_height = clamped);
+                            }
+                            this.queue_resize_drag = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element(),
         )
     }
 
     /// Music mode's "Now playing": the cover art (or the video) and what plays next,
     /// laid out like YouTube Music.
-    fn render_now_playing(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_now_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::music;
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
@@ -2104,7 +2429,7 @@ impl WatchPage {
         };
         let width = ui.content_width.max(px(320.));
         // the page area: the window minus the top bar, tab bar (when shown) and music bar
-        let top_chrome = 56. + if ui.tab_bar_open { crate::ui::app::TAB_BAR_HEIGHT } else { 0. };
+        let top_chrome = 56.;
         let height = (ui.viewport.height - px(top_chrome + music::BAR_HEIGHT)).max(px(240.));
         let two_col = width > px(900.);
         let side_w = if two_col { px(440.) } else { width };
@@ -2176,7 +2501,13 @@ impl WatchPage {
             // the next song's page is still loading: the list it plays from is known
             .or_else(|| m.playlist_title.clone().filter(|(id, _)| self.playlist_id.as_ref() == Some(id)).map(|(_, t)| t))
             .unwrap_or_else(|| translate("Up next").to_string());
-        let mut list = div().id("music-queue").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        let mut list = div()
+            .id("music-queue")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.music_queue_scroll);
         if queue.len() > 1 {
             for (i, v) in queue.iter().enumerate() {
                 let current = pos == Some(i);
@@ -2248,7 +2579,7 @@ impl WatchPage {
                     .child(div().text_xs().text_color(p.text2).child(translate("Playing from").to_string()))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(source)),
             )
-            .child(list);
+            .child(div().flex_1().min_h_0().overflow_hidden().child(nested_scroll_with_bar("music-queue-wrap", &self.music_queue_scroll, list, window)));
         div()
             .size_full()
             .flex()
@@ -2500,7 +2831,7 @@ impl Render for WatchPage {
                 .into_any_element();
         }
         if crate::ui::music::on(cx) {
-            return self.render_now_playing(cx);
+            return self.render_now_playing(window, cx);
         }
         let vp = ui.viewport;
         let avail = vp.width - px(48.);
@@ -2529,19 +2860,25 @@ impl Render for WatchPage {
             _ => None,
         };
         let comments_loading = !settings.hide_comments && matches!(self.comments, Some(Load::Loading));
-        let watch_ready = info.is_some() && !comments_loading;
+        let watch_ready = info.is_some() && !comments_loading && !self.votes_pending;
         let primary_info: AnyElement = match (&self.info, &info) {
             (_, Some(w)) if watch_ready => {
-                let i = self.render_info(w, cx);
+                let i = self.render_info(w, window, cx);
                 let c = self.render_comments(w, cx);
                 div().flex().flex_col().child(i).child(c).into_any_element()
             }
             (Load::Error(e), _) => selectable_text("watch-err", tf!("Could not load video details: {0}", e)).py_4().text_color(p.text2).into_any_element(),
             _ => skeleton_watch_info(cx),
         };
-        let chapters_panel = self.render_chapters_panel(cx);
-        let queue_panel = self.render_queue_panel(window, cx);
-        let chat_panel = self.render_chat((two_col && !theater).then_some(player_h), window, cx);
+        let (chapters_panel, queue_panel, chat_panel) = if watch_ready {
+            (
+                self.render_chapters_panel(window, cx),
+                self.render_queue_panel(window, cx),
+                self.render_chat((two_col && !theater).then_some(player_h), window, cx),
+            )
+        } else {
+            (None, None, None)
+        };
         let related = if watch_ready {
             info.as_ref().map(|w| self.render_related(w, cx))
         } else if !matches!(self.info, Load::Error(_)) {
@@ -2596,7 +2933,6 @@ impl Render for WatchPage {
                         .w_full()
                         .flex()
                         .justify_center()
-                        .when(!amb_on && !full_height, |d| d.bg(black()))
                         .child(player_wrap),
                 )
                 .child(
@@ -2640,7 +2976,8 @@ impl Render for WatchPage {
                     .absolute()
                     .size_full(),
             )
-            .child(page_scroll("watch-scroll", &self.scroll).child(body));
+            .child(page_scroll_no_bar("watch-scroll", &self.scroll).child(body))
+            .children(self.render_queue_resize_overlay(cx));
         if amb_on {
             let sy: Pixels = self.scroll.offset().y;
             let amb_y = sy - (amb_h - player_h) * 0.5;
@@ -2816,7 +3153,7 @@ pub(crate) fn thread_branch(child: AnyElement, last: bool, avatar: f32, line: Hs
         .relative()
         .pt_3()
         .pl(px(indent))
-        .when(!last, |d| d.child(div().absolute().left(px(x)).top_0().bottom_0().w(px(2.)).bg(line)))
+        .when(!last, |d| d.child(div().absolute().left(px(x)).top(px(12.)).bottom_0().w(px(2.)).bg(line)))
         .child(
             div()
                 .absolute()

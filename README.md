@@ -119,6 +119,7 @@ Contributions, bug reports, and pull requests are welcome. Please read [CONTRIBU
 
 - Original project: [Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by **Avaneesh-Inamdar**
 - Powered by [mpv](https://mpv.io), [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org), [SponsorBlock](https://sponsor.ajay.app), [DeArrow](https://dearrow.ajay.app), [Return YouTube Dislike](https://returnyoutubedislike.com), [GPUI](https://www.gpui.rs), and [Ambient Light](#features)
+- Gemini Neon, Gemini Hydrogen, Gemini Helium, Deepseek v4.1 Flash
 
 Independent project; not affiliated with or endorsed by YouTube or Google.
 

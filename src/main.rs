@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod api;
 mod assets;
+mod discord_rpc;
 mod display;
 mod downloads;
 mod feed;
@@ -150,10 +151,10 @@ fn main() {
             perf::mark("gpui running");
             gpui_kit::init(cx);
             let _ = cx.text_system().add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-Regular.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-Medium.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-SemiBold.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GoogleSans-Bold.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/figtree-vn-regular.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/figtree-vn-bold.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/figtree-vn-italic.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/figtree-vn-bold-italic.ttf")),
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Oswald-Regular.ttf")),
                 std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Oswald-Medium.ttf")),
             ]);
@@ -199,6 +200,7 @@ fn main() {
                 media_controls::init(window, cx);
                 #[cfg(target_os = "linux")]
                 mpris::init(cx);
+                discord_rpc::init(cx);
                 let app = cx.new(|cx| ui::app::AppView::new(window, cx));
                 cx.new(|_| ui::app::Shell::new(app))
             })

@@ -208,7 +208,11 @@ fn web_call_with_session(session: &Session, endpoint: &str, mut body: Value) -> 
     let auth = sapisid_auth(session).ok_or_else(|| anyhow!("browser sign-in not connected"))?;
     let st = crate::store::settings_snapshot();
     let cver = reporting::web_client_version();
-    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": cver, "hl": st.language, "gl": st.region } });
+    body["context"] = if st.disable_auto_translate {
+        json!({ "client": { "clientName": "WEB", "clientVersion": cver, "gl": st.region } })
+    } else {
+        json!({ "client": { "clientName": "WEB", "clientVersion": cver, "hl": st.language, "gl": st.region } })
+    };
     let mut headers: Vec<(&str, &str)> = vec![
         ("Cookie", &cookie),
         ("Authorization", &auth),

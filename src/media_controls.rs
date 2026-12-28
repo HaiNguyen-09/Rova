@@ -44,7 +44,7 @@ impl Published {
             MediaPlaybackStatus::Playing
         };
         let next = player.queue_pos.is_some_and(|i| i + 1 < player.queue.len())
-            || (player.loop_queue && !player.queue.is_empty())
+            || (player.queue_loop != crate::player::controller::QueueLoop::Off && !player.queue.is_empty())
             || player.autoplay_next.is_some();
         let previous = status != MediaPlaybackStatus::Closed;
         if self.playback != Some((status, next, previous)) {
