@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo/256.png" alt="Rova" width="88">
+  <img src="assets/logo.png" alt="Rova" width="88">
 </p>
 
 <h1 align="center">Rova</h1>
