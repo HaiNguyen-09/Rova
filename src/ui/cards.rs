@@ -1011,10 +1011,10 @@ fn subscribe_button_styled(id: SharedString, c: &ChannelItem, subscribed: bool, 
         .when(subscribed, move |d| {
             d.pr_3()
                 .child(bell)
-                .child(t("Subscribed"))
+                .child(div().line_height(relative(1.0)).pb(px(1.)).child(t("Subscribed")))
                 .child(icon("chevron-down").size_4().text_color(p.text))
         })
-        .when(!subscribed, |d| d.child(t("Subscribe")))
+        .when(!subscribed, |d| d.child(div().line_height(relative(1.0)).pb(px(1.)).child(t("Subscribe"))))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();

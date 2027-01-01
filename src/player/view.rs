@@ -2748,12 +2748,12 @@ impl PlayerView {
                 .text_color(white())
                 .child(div().w(sc(16.)).flex_none().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size(sc(16.)).text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size(sc(16.)).text_color(white()))))
                 .child(if has_value {
-                    div().flex_none().whitespace_nowrap().child(label)
+                    div().flex_none().whitespace_nowrap().line_height(relative(1.0)).pb(sc(1.)).child(label)
                 } else {
-                    div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label)
+                    div().flex_1().min_w_0().whitespace_nowrap().truncate().line_height(relative(1.0)).pb(sc(1.)).child(label)
                 })
                 .when_some(value, |d, v| {
-                    d.child(div().flex_1().min_w_0().whitespace_nowrap().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(v))
+                    d.child(div().flex_1().min_w_0().whitespace_nowrap().truncate().text_right().line_height(relative(1.0)).pb(sc(1.)).text_color(hsla(0., 0., 1., 0.7)).child(v))
                         .child(icon("chevron-right").size(sc(14.)).flex_none().text_color(white()))
                 })
         };
@@ -2840,7 +2840,7 @@ impl PlayerView {
                         .text_size(tc(14.))
                         .text_color(white())
                         .child(div().w(sc(16.)).child(icon(icon_name).size(sc(16.)).text_color(white())))
-                        .child(div().flex_1().whitespace_nowrap().child(translate(label)))
+                        .child(div().flex_1().whitespace_nowrap().line_height(relative(1.0)).pb(sc(1.)).child(translate(label)))
                         .child(
                             div()
                                 .relative()
@@ -2966,9 +2966,9 @@ impl PlayerView {
                                     .gap(sc(6.))
                                     .flex_1()
                                     .whitespace_nowrap()
-                                    .child(format!("{q}p"))
+                                    .child(div().line_height(relative(1.0)).pb(sc(1.)).child(format!("{q}p")))
                                     .when_some(badge, |d, b| {
-                                        d.child(div().text_size(tc(12.)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child(b))
+                                        d.child(div().text_size(tc(12.)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.0)).pb(sc(1.)).text_color(accent).child(b))
                                     }),
                             )
                             .when(!closing, |d| {
@@ -3229,6 +3229,9 @@ impl PlayerView {
                                 let active = st.ambilight_layouts == mode;
                                 div()
                                     .id(mid(&format!("amb-lay-{mode}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
@@ -3244,7 +3247,7 @@ impl PlayerView {
                                                 cx.notify();
                                             }))
                                     })
-                                    .child(translate(lbl))
+                                    .child(div().line_height(relative(1.0)).pb(px(1.)).child(translate(lbl)))
                             }))),
                     )
                     .child(
@@ -3278,7 +3281,7 @@ impl PlayerView {
                                         cx.notify();
                                     }))
                             })
-                            .child(translate("Enabled"))
+                            .child(div().line_height(relative(1.0)).pb(px(1.)).child(translate("Enabled")))
                             .child(
                                 div()
                                     .relative()
@@ -3385,8 +3388,8 @@ impl PlayerView {
                                         t.navigate_menu(Menu::CaptionPick(field), true, cx);
                                     }))
                             })
-                            .child(div().flex_none().whitespace_nowrap().child(translate(label).to_string()))
-                            .child(div().flex_1().min_w_0().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(value))
+                            .child(div().flex_none().whitespace_nowrap().line_height(relative(1.0)).pb(px(1.)).child(translate(label).to_string()))
+                            .child(div().flex_1().min_w_0().truncate().text_right().line_height(relative(1.0)).pb(px(1.)).text_color(hsla(0., 0., 1., 0.7)).child(value))
                             .child(icon("chevron-right").size_4().flex_none().text_color(white())),
                     );
                 }

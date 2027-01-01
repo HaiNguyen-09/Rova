@@ -3177,6 +3177,19 @@ impl AppView {
         open_menu_tagged("account-menu", pos, items, window, cx);
     }
 
+    fn take_cached_watch(&mut self, id: &str, start: Option<f64>, cx: &App) -> Option<AnyView> {
+        let playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
+        let valid = start.is_none()
+            && playing.as_deref() == Some(id)
+            && self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id);
+        if valid {
+            self.cached_watch.take().map(|(_, view)| view)
+        } else {
+            self.cached_watch = None;
+            None
+        }
+    }
+
     pub fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         // items without a known channel/video/playlist have nothing to open
         match &route {
@@ -3206,20 +3219,19 @@ impl AppView {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
         let page = match &route {
-            Route::Watch { id, .. } => {
-                if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) {
-                    self.cached_watch.take().unwrap().1
-                } else {
-                    self.cached_watch = None;
-                    build_page(&route, window, cx)
-                }
-            }
+            Route::Watch { id, start, .. } => self
+                .take_cached_watch(id, *start, cx)
+                .unwrap_or_else(|| build_page(&route, window, cx)),
             _ => build_page(&route, window, cx),
         };
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
         if let Route::Watch { id, .. } = &old_route {
-            self.cached_watch = Some((id.clone(), old_page.clone()));
+            if !matches!(self.route, Route::Watch { .. }) {
+                self.cached_watch = Some((id.clone(), old_page.clone()));
+            } else {
+                self.cached_watch = None;
+            }
         }
         if let Some(old_thumb) = self.tabs.get_mut(self.active_tab).and_then(|t| t.preview_thumb.take()) {
             cx.drop_image(old_thumb.0, None);
@@ -3360,6 +3372,7 @@ impl AppView {
         self.tab_hover_target = None;
         self.tab_close_hover = None;
         self.tab_hover_gen = self.tab_hover_gen.wrapping_add(1);
+        self.cached_watch = None;
         self.drawer_open = false;
         self.sidebar_animate = false;
         let cur_search = self.search.read(cx).value().to_string();
@@ -4120,15 +4133,19 @@ impl AppView {
             crate::ui::slot::clear_slot(cx);
             crate::ui::image_cache::on_navigate(cx);
             let next_page = p.unwrap_or_else(|| match &r {
-                Route::Watch { id, .. } if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) => {
-                    self.cached_watch.take().unwrap().1
-                }
+                Route::Watch { id, start, .. } => self
+                    .take_cached_watch(id, *start, cx)
+                    .unwrap_or_else(|| build_page(&r, window, cx)),
                 _ => build_page(&r, window, cx),
             });
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, next_page);
             if let Route::Watch { id, .. } = &cur_r {
-                self.cached_watch = Some((id.clone(), cur_p.clone()));
+                if !matches!(self.route, Route::Watch { .. }) {
+                    self.cached_watch = Some((id.clone(), cur_p.clone()));
+                } else {
+                    self.cached_watch = None;
+                }
             }
             pause_short_on_leave(&cur_r, &self.route, cx);
             Self::push_history_entry(&mut self.forward, cur_r, cur_p);
@@ -4152,15 +4169,19 @@ impl AppView {
             crate::ui::slot::clear_slot(cx);
             crate::ui::image_cache::on_navigate(cx);
             let next_page = p.unwrap_or_else(|| match &r {
-                Route::Watch { id, .. } if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) => {
-                    self.cached_watch.take().unwrap().1
-                }
+                Route::Watch { id, start, .. } => self
+                    .take_cached_watch(id, *start, cx)
+                    .unwrap_or_else(|| build_page(&r, window, cx)),
                 _ => build_page(&r, window, cx),
             });
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, next_page);
             if let Route::Watch { id, .. } = &cur_r {
-                self.cached_watch = Some((id.clone(), cur_p.clone()));
+                if !matches!(self.route, Route::Watch { .. }) {
+                    self.cached_watch = Some((id.clone(), cur_p.clone()));
+                } else {
+                    self.cached_watch = None;
+                }
             }
             pause_short_on_leave(&cur_r, &self.route, cx);
             Self::push_history_entry(&mut self.history, cur_r, cur_p);
@@ -6762,6 +6783,7 @@ impl Render for AppView {
                 if *cur != id {
                     crate::ui::image_cache::on_navigate(cx);
                     let r = Route::Watch { id, playlist: playlist.clone(), start: None };
+                    self.cached_watch = None;
                     let page = build_page(&r, window, cx);
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);

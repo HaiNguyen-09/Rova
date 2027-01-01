@@ -203,7 +203,7 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 }
 
 /// Decoded images above this are freed, least recently shown first.
-const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const BUDGET_BYTES: usize = 96 * 1024 * 1024;
 
 struct Entry {
     item: Slot,
@@ -340,7 +340,7 @@ impl LruImageCache {
         let mut stale: Vec<(bool, u64, u64, u64)> = self
             .items
             .iter()
-            .filter(|(_, e)| !matches!(e.item, Slot::Gpui(_)) && tick.saturating_sub(e.used_tick) > 200)
+            .filter(|(_, e)| !matches!(e.item, Slot::Gpui(_)) && tick.saturating_sub(e.used_tick) > 2000)
             .map(|(k, e)| (e.bytes <= 64 * 1024, e.used_gen, e.used_tick, *k))
             .collect();
         stale.sort_unstable();

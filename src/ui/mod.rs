@@ -370,7 +370,7 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .hover(move |s| s.bg(p.hover))
         .active(move |s| s.bg(p.pressed()))
         .when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(p.text)))
-        .when(!label.is_empty(), |d| d.child(label))
+        .when(!label.is_empty(), |d| d.child(div().line_height(relative(1.0)).pb(px(1.)).child(label)))
 }
 
 pub const MENU_ZOOM_MIN: f32 = 0.56;
@@ -608,7 +608,10 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
     let p = pal(cx);
     div()
         .id(id.into())
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
         .px_3()
         .py_1p5()
         .rounded_lg()
@@ -617,7 +620,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .cursor_pointer()
         .when(active, |d| d.bg(p.chip_active_bg).text_color(p.chip_active_fg))
         .when(!active, move |d| d.bg(p.chip).text_color(p.text).hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed())))
-        .child(label.into())
+        .child(div().line_height(relative(1.0)).pb(px(1.)).child(label.into()))
 }
 
 pub fn spinner(cx: &App) -> impl IntoElement {

@@ -287,6 +287,7 @@ impl DirectXRenderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
+        self.atlas.end_frame();
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -1438,6 +1439,10 @@ impl<T> PipelineState<T> {
             device_context.PSSetShaderResources(0, Some(texture));
 
             device_context.DrawInstanced(4, instance_count, 0, 0);
+            // Unbind atlas SRVs immediately to avoid read-after-write hazards
+            // on discrete GPUs (NVIDIA/AMD) when atlas tiles are uploaded later.
+            device_context.VSSetShaderResources(0, Some(&[None]));
+            device_context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
     }
@@ -1497,6 +1502,10 @@ impl<T> PipelineState<T> {
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
+            // Unbind atlas SRVs immediately to avoid read-after-write hazards
+            // on discrete GPUs (NVIDIA/AMD) when atlas tiles are uploaded later.
+            device_context.VSSetShaderResources(0, Some(&[None]));
+            device_context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
     }
