@@ -383,30 +383,56 @@ pub fn play_previous(window: &mut Window, cx: &mut App) {
 // ───────────────────────── menus & dialogs ─────────────────────────
 
 #[derive(Clone)]
+pub enum MenuSubmenu {
+    Playlists(VideoItem),
+    Download(VideoItem),
+}
+
+#[derive(Clone)]
 pub struct MenuItem {
     pub icon: &'static str,
     pub label: SharedString,
     pub action: Arc<dyn Fn(&mut Window, &mut App)>,
     /// an on/off item: the player menu shows a checkbox at the end of the row
     pub checked: Option<bool>,
-    /// the player menu draws a divider line above this item
+    /// draws a divider line above this item
     pub divider: bool,
+    /// destructive / negative item (light red tint)
+    pub danger: bool,
+    /// optional hover submenu (with safe triangle & hover-intent delay)
+    pub submenu: Option<MenuSubmenu>,
 }
 
 impl MenuItem {
     pub fn new(icon: &'static str, label: impl Into<SharedString>, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { icon, label: label.into(), action: Arc::new(f), checked: None, divider: false }
+        Self { icon, label: label.into(), action: Arc::new(f), checked: None, divider: false, danger: false, submenu: None }
     }
 
     pub fn checked(mut self, on: bool) -> Self {
         self.checked = Some(on);
         self
     }
+
+    pub fn divider(mut self) -> Self {
+        self.divider = true;
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn submenu(mut self, sub: MenuSubmenu) -> Self {
+        self.submenu = Some(sub);
+        self
+    }
 }
 
 #[derive(Clone)]
 pub enum MenuContent {
-    Items(Vec<MenuItem>),
+    Items(Entity<ContextMenuView>),
+    Download(Entity<crate::ui::download_menu::DownloadMenu>),
     /// the video's right-click menu, drawn like youtube.com's player menu
     Player(Vec<MenuItem>),
     View(AnyView),
@@ -424,23 +450,60 @@ impl Global for MenuTag {}
 pub struct MenuClosedAt(pub Option<(SharedString, std::time::Instant)>);
 impl Global for MenuClosedAt {}
 
+/// Closes the currently open menu with its reverse zoom animation when supported.
+pub fn close_menu_animated(cx: &mut App) {
+    let cur = cx.try_global::<OpenMenu>().and_then(|m| m.0.clone());
+    match cur.map(|(_, c)| c) {
+        Some(MenuContent::Items(view)) => {
+            view.update(cx, |m, cx| m.begin_close(cx));
+        }
+        Some(MenuContent::Download(dm)) => {
+            dm.update(cx, |m, cx| m.begin_close(cx));
+        }
+        Some(_) => {
+            cx.set_global(OpenMenu(None));
+            cx.refresh_windows();
+        }
+        None => {}
+    }
+}
+
 /// Returns true if clicking the button identified by `tag` should close the menu
 /// (either it is already open for `tag`, or an outside-down just closed it).
 pub fn should_toggle_close_menu(tag: impl Into<SharedString>, cx: &mut App) -> bool {
     let tag: SharedString = tag.into();
-    let is_open = cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).is_some()
-        && cx.try_global::<MenuTag>().and_then(|t| t.0.as_ref()) == Some(&tag);
-    if is_open {
-        cx.set_global(OpenMenu(None));
+    let open_match = cx.try_global::<MenuTag>().and_then(|t| t.0.as_ref()) == Some(&tag);
+    let is_actively_open = if open_match {
+        match cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).map(|(_, c)| c) {
+            Some(MenuContent::Items(v)) => v.read(cx).zoom.is_open(),
+            Some(MenuContent::Download(dm)) => dm.read(cx).zoom.is_open(),
+            Some(_) => true,
+            None => false,
+        }
+    } else {
+        false
+    };
+    if is_actively_open {
+        close_menu_animated(cx);
         cx.set_global(MenuTag(None));
-        cx.refresh_windows();
         return true;
     }
-    let just_closed = cx
+    let is_closing_same_tag = cx
         .try_global::<MenuClosedAt>()
         .and_then(|c| c.0.as_ref())
-        .is_some_and(|(t, at)| t == &tag && at.elapsed() < std::time::Duration::from_millis(300));
-    if just_closed {
+        .is_some_and(|(t, at)| {
+            t == &tag
+                && (at.elapsed() < std::time::Duration::from_millis(300)
+                    || matches!(
+                        cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).map(|(_, c)| c),
+                        Some(MenuContent::Items(v)) if v.read(cx).zoom.is_closing()
+                    )
+                    || matches!(
+                        cx.try_global::<OpenMenu>().and_then(|m| m.0.as_ref()).map(|(_, c)| c),
+                        Some(MenuContent::Download(dm)) if dm.read(cx).zoom.is_closing()
+                    ))
+        });
+    if is_closing_same_tag {
         cx.set_global(MenuClosedAt(None));
         return true;
     }
@@ -454,10 +517,807 @@ pub fn should_toggle_close_menu(tag: impl Into<SharedString>, cx: &mut App) -> b
 pub struct MenuWindow(pub Option<AnyWindowHandle>);
 impl Global for MenuWindow {}
 
+enum SubmenuContent {
+    Playlists(VideoItem),
+    Download(Entity<crate::ui::download_menu::DownloadMenu>),
+}
+
+struct OpenSubmenu {
+    idx: usize,
+    kind: SubmenuContent,
+    trigger_cursor: Point<Pixels>,
+    row_y: Pixels,
+    flip_left: bool,
+    zoom: crate::ui::MenuZoom,
+    dl_ext_zoom: Option<std::rc::Rc<std::cell::Cell<(f32, f32)>>>,
+}
+
+pub struct ContextMenuView {
+    items: Vec<MenuItem>,
+    anchor: Point<Pixels>,
+    main_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    sub_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    row_tops: Vec<std::rc::Rc<std::cell::Cell<Pixels>>>,
+    open_sub: Option<OpenSubmenu>,
+    closing_sub: Option<OpenSubmenu>,
+    hover_idx: Option<usize>,
+    in_submenu: bool,
+    pending_open_gen: u64,
+    grace_gen: u64,
+    last_mouse: Point<Pixels>,
+    pub zoom: crate::ui::MenuZoom,
+}
+
+pub(crate) fn in_safe_triangle(p: Point<Pixels>, a: Point<Pixels>, sub: Bounds<Pixels>, flip_left: bool) -> bool {
+    let sw = f32::from(sub.size.width);
+    let sh = f32::from(sub.size.height);
+    if sw <= 1.0 || sh <= 1.0 {
+        return false;
+    }
+    let sx = f32::from(sub.origin.x);
+    let sy = f32::from(sub.origin.y);
+    let edge_x = if flip_left { sx + sw } else { sx };
+    let b = (edge_x, sy - 14.0);
+    let c = (edge_x, sy + sh + 14.0);
+    let pt = (f32::from(p.x), f32::from(p.y));
+    let ap = (f32::from(a.x), f32::from(a.y));
+    let sign = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| -> f32 {
+        (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
+    };
+    let d1 = sign(pt, ap, b);
+    let d2 = sign(pt, b, c);
+    let d3 = sign(pt, c, ap);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
+impl ContextMenuView {
+    fn new(pos: Point<Pixels>, items: Vec<MenuItem>) -> Self {
+        let row_tops = (0..items.len()).map(|_| std::rc::Rc::new(std::cell::Cell::new(px(0.)))).collect();
+        Self {
+            items,
+            anchor: pos,
+            main_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            sub_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            row_tops,
+            open_sub: None,
+            closing_sub: None,
+            hover_idx: None,
+            in_submenu: false,
+            pending_open_gen: 0,
+            grace_gen: 0,
+            last_mouse: pos,
+            zoom: crate::ui::MenuZoom::open_now(),
+        }
+    }
+
+    pub fn begin_close(&mut self, cx: &mut Context<Self>) {
+        if self.zoom.is_closing() {
+            return;
+        }
+        self.zoom.start_close();
+        if let Some(ref mut open) = self.open_sub {
+            open.zoom.start_close();
+            if let SubmenuContent::Download(ref dm) = open.kind {
+                let dm = dm.clone();
+                dm.update(cx, |m, cx| m.begin_close_nested(cx));
+            }
+        }
+        let eid = cx.entity_id();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs_f32(crate::ui::MENU_CLOSE_SECS + 0.04))
+                .await;
+            let _ = cx.update(|cx| {
+                if matches!(&cx.global::<OpenMenu>().0, Some((_, MenuContent::Items(e))) if e.entity_id() == eid) {
+                    cx.set_global(OpenMenu(None));
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn final_size(&self, vp: Size<Pixels>) -> (f32, f32) {
+        let fw = 236.0_f32;
+        let div_count = self.items.iter().filter(|it| it.divider).count();
+        let fh = (self.items.len() as f32 * 32.0 + div_count as f32 * 13.0 + 12.0)
+            .min((f32::from(vp.height) - 16.0).max(80.0));
+        (fw, fh)
+    }
+
+    fn open_submenu_now(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
+        // Never replay the open animation when clicking an already-open submenu row.
+        if let Some(ref mut open) = self.open_sub {
+            if open.idx == idx {
+                if open.zoom.is_closing() {
+                    open.zoom.resume_open();
+                    cx.notify();
+                }
+                self.pending_open_gen = self.pending_open_gen.wrapping_add(1);
+                self.grace_gen = self.grace_gen.wrapping_add(1);
+                return;
+            }
+        }
+        let Some(sub) = self.items.get(idx).and_then(|it| it.submenu.clone()) else {
+            return;
+        };
+        let vp = window.viewport_size();
+        let (fw, fh) = self.final_size(vp);
+        let (fx, _fy) = crate::ui::place_menu(self.anchor, fw, fh, vp);
+        let sub_w = match &sub {
+            MenuSubmenu::Playlists(_) => 240.0_f32,
+            MenuSubmenu::Download(_) => 256.0_f32,
+        };
+        let flip_left = fx + fw + sub_w + 12.0 > f32::from(vp.width) && fx >= sub_w + 12.0;
+        let row_y = self
+            .row_tops
+            .get(idx)
+            .map(|c| c.get())
+            .filter(|y| *y > px(0.))
+            .unwrap_or_else(|| px(6. + idx as f32 * 32.));
+        let (kind, dl_ext_zoom) = match sub {
+            MenuSubmenu::Playlists(v) => (SubmenuContent::Playlists(v), None),
+            MenuSubmenu::Download(v) => {
+                let ext = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, crate::ui::MENU_ZOOM_MIN)));
+                let dm = crate::ui::download_menu::create_with_side(self.anchor, v, flip_left, ext.clone(), cx);
+                (SubmenuContent::Download(dm), Some(ext))
+            }
+        };
+        self.pending_open_gen = self.pending_open_gen.wrapping_add(1);
+        self.grace_gen = self.grace_gen.wrapping_add(1);
+        if let Some(mut prev) = self.open_sub.take() {
+            prev.zoom.start_close();
+            if let SubmenuContent::Download(ref dm) = prev.kind {
+                let dm = dm.clone();
+                dm.update(cx, |m, cx| m.begin_close_nested(cx));
+            }
+            self.closing_sub = Some(prev);
+        }
+        self.open_sub = Some(OpenSubmenu {
+            idx,
+            kind,
+            trigger_cursor: self.last_mouse,
+            row_y,
+            flip_left,
+            zoom: crate::ui::MenuZoom::open_now(),
+            dl_ext_zoom,
+        });
+        cx.notify();
+    }
+
+    fn schedule_grace_close(&mut self, cx: &mut Context<Self>) {
+        self.grace_gen = self.grace_gen.wrapping_add(1);
+        let serial = self.grace_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let _ = this.update(cx, |m, cx| {
+                if m.grace_gen == serial && !m.in_submenu && !m.sub_bounds.get().contains(&m.last_mouse) {
+                    let sub_alive = if let Some(ref open) = m.open_sub {
+                        if let SubmenuContent::Download(ref dm) = open.kind {
+                            dm.read(cx).is_hovered() || dm.read(cx).sub_bounds.get().contains(&m.last_mouse)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !sub_alive {
+                        if let Some(ref mut open) = m.open_sub {
+                            if m.hover_idx != Some(open.idx) && open.zoom.is_open() {
+                                open.zoom.start_close();
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_row_hover(&mut self, idx: usize, hovered: bool, window: &Window, cx: &mut Context<Self>) {
+        if !hovered {
+            if self.hover_idx == Some(idx) {
+                self.hover_idx = None;
+            }
+            return;
+        }
+        self.hover_idx = Some(idx);
+        let has_sub = self.items.get(idx).is_some_and(|it| it.submenu.is_some());
+        let in_tri = self
+            .open_sub
+            .as_ref()
+            .is_some_and(|open| in_safe_triangle(self.last_mouse, open.trigger_cursor, self.sub_bounds.get(), open.flip_left));
+
+        if has_sub {
+            if let Some(ref mut open) = self.open_sub {
+                if open.idx == idx {
+                    self.grace_gen = self.grace_gen.wrapping_add(1);
+                    if open.zoom.is_closing() {
+                        open.zoom.resume_open();
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
+            if in_tri {
+                self.schedule_grace_close(cx);
+            }
+            self.pending_open_gen = self.pending_open_gen.wrapping_add(1);
+            let serial = self.pending_open_gen;
+            let wh = window.window_handle();
+            let delay_ms = if in_tri { 300 } else { 180 };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(delay_ms)).await;
+                let _ = cx.update(|cx| {
+                    let _ = wh.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |m, cx| {
+                            if m.pending_open_gen == serial && m.hover_idx == Some(idx) {
+                                m.open_submenu_now(idx, window, cx);
+                            }
+                        });
+                    });
+                });
+            })
+            .detach();
+        } else if self.open_sub.is_some() {
+            self.pending_open_gen = self.pending_open_gen.wrapping_add(1);
+            let nested_hovered = self.open_sub.as_ref().is_some_and(|open| {
+                matches!(&open.kind, SubmenuContent::Download(dm) if dm.read(cx).is_hovered())
+            });
+            if in_tri || nested_hovered {
+                self.schedule_grace_close(cx);
+            } else if let Some(ref mut open) = self.open_sub {
+                if open.zoom.is_open() {
+                    self.grace_gen = self.grace_gen.wrapping_add(1);
+                    open.zoom.start_close();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn render_playlists_submenu(video: &VideoItem, scale: f32, blur: bool, menu_bg: Hsla, p: Pal, closing: bool, cx: &mut Context<Self>) -> (f32, AnyElement) {
+        let ssc = |v: f32| px(v * scale);
+        let tsc = |v: f32| px(v * crate::ui::zoom_text_scale(scale));
+        let s_anim = scale < 0.999;
+        let id_pfx = if closing { "ctx-plc" } else { "ctx-pl" };
+        let hover_bg = if blur {
+            if p.dark { hsla(0., 0., 1., 0.10) } else { hsla(0., 0., 0., 0.08) }
+        } else {
+            p.hover
+        };
+        let divider = if p.dark { hsla(0., 0., 1., 0.12) } else { p.border };
+        let locals = store::playlists();
+        let yt_list: Vec<PlaylistItem> = cx
+            .try_global::<AppHandle>()
+            .and_then(|h| h.0.upgrade())
+            .and_then(|app| app.read(cx).yt_playlists.clone())
+            .unwrap_or_default();
+        let yt_saved: std::collections::HashMap<(String, String), (bool, bool)> = cx
+            .try_global::<AppHandle>()
+            .and_then(|h| h.0.upgrade())
+            .map(|app| app.read(cx).yt_saved.clone())
+            .unwrap_or_default();
+        let yt_filtered: Vec<PlaylistItem> = yt_list.into_iter().filter(|pl| pl.id != "LL").collect();
+        let row_count = locals.len() + yt_filtered.len();
+        let list_est_h = if row_count == 0 {
+            44.0
+        } else {
+            (row_count as f32 * 32.0 + if !locals.is_empty() && !yt_filtered.is_empty() { 13.0 } else { 0.0 } + 12.0).min(260.0)
+        };
+        let est_total_h = list_est_h + 1.0 + 44.0;
+
+        let mut list = div()
+            .id(SharedString::from(format!("{id_pfx}-list")))
+            .flex()
+            .flex_col()
+            .max_h(ssc(260.))
+            .when(!closing, |d| d.overflow_y_scroll())
+            .when(closing, |d| d.overflow_hidden())
+            .py(ssc(6.));
+        if locals.is_empty() && yt_filtered.is_empty() {
+            list = list.child(
+                div()
+                    .px(ssc(12.))
+                    .py(ssc(8.))
+                    .text_size(tsc(12.))
+                    .whitespace_nowrap()
+                    .text_color(p.text2)
+                    .child(t("No playlists yet")),
+            );
+        }
+        for pl in locals {
+            let pid = pl.id;
+            let name = pl.name.clone();
+            let vid = video.id.clone();
+            let v_clone = video.clone();
+            let saved = store::playlist_contains(pid, &vid);
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("{id_pfx}-l-{pid}")))
+                    .flex()
+                    .items_center()
+                    .gap(ssc(10.))
+                    .mx(ssc(6.))
+                    .px(ssc(10.))
+                    .h(ssc(32.))
+                    .rounded(ssc(8.))
+                    .text_size(tsc(14.))
+                    .text_color(p.text)
+                    .when(!closing, |d| {
+                        d.cursor_pointer()
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if store::playlist_contains(pid, &vid) {
+                                    store::playlist_remove(pid, &vid);
+                                    toast(cx, tf!("Removed from {0}", name));
+                                } else {
+                                    store::playlist_add(pid, &v_clone);
+                                    toast(cx, tf!("Saved to {0}", name));
+                                }
+                                cx.refresh_windows();
+                            })
+                    })
+                    .child(
+                        div()
+                            .w(ssc(16.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(saved, |d| d.child(icon("check").size(ssc(16.)).text_color(p.accent))),
+                    )
+                    .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(pl.name)),
+            );
+        }
+        if !yt_filtered.is_empty() {
+            list = list.child(div().my(ssc(6.)).mx(ssc(10.)).h(px(1.)).bg(divider));
+            for pl in yt_filtered {
+                let (pid, name, vid) = (pl.id.clone(), pl.title.clone(), video.id.clone());
+                let saved = yt_saved.get(&(pid.clone(), vid.clone())).is_some_and(|(s, _)| *s);
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("{id_pfx}-y-{}", pl.id)))
+                        .flex()
+                        .items_center()
+                        .gap(ssc(10.))
+                        .mx(ssc(6.))
+                        .px(ssc(10.))
+                        .h(ssc(32.))
+                        .rounded(ssc(8.))
+                        .text_size(tsc(14.))
+                        .text_color(p.text)
+                        .when(!closing, |d| {
+                            d.cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let save = !saved;
+                                    let (pid_k, vid_k, name2) = (pid.clone(), vid.clone(), name.clone());
+                                    let (pid2, vid2) = (pid.clone(), vid.clone());
+                                    cx.spawn(async move |cx| {
+                                        let res = blocking(move || {
+                                            if save {
+                                                crate::api::auth::add_to_playlist(&pid2, &vid2)
+                                            } else {
+                                                crate::api::auth::remove_many_from_playlist(&pid2, &[vid2])
+                                            }
+                                        })
+                                        .await;
+                                        let _ = cx.update(|cx| {
+                                            match res {
+                                                Ok(()) => {
+                                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                                        app.update(cx, |a, _| {
+                                                            a.yt_saved.insert((pid_k, vid_k), (save, false));
+                                                        });
+                                                    }
+                                                    toast(cx, if save { tf!("Saved to {0}", name2) } else { tf!("Removed from {0}", name2) });
+                                                }
+                                                Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
+                                            }
+                                            cx.refresh_windows();
+                                        });
+                                    })
+                                    .detach();
+                                })
+                        })
+                        .child(
+                            div()
+                                .w(ssc(16.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(saved, |d| d.child(icon("check").size(ssc(16.)).text_color(p.accent))),
+                        )
+                        .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(pl.title)),
+                );
+            }
+        }
+
+        let v_new = video.clone();
+        let el = div()
+            .w(ssc(240.))
+            .when(s_anim, |d| d.h(ssc(est_total_h)))
+            .rounded(ssc(12.))
+            .overflow_hidden()
+            .relative()
+            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(12.), menu_bg)))
+            .when(!blur, |d| d.bg(p.surface2).border_1().border_color(p.border))
+            .shadow_xl()
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(div().mx(ssc(10.)).h(px(1.)).bg(divider))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_pfx}-new")))
+                            .flex()
+                            .items_center()
+                            .gap(ssc(10.))
+                            .mx(ssc(6.))
+                            .my(ssc(6.))
+                            .px(ssc(10.))
+                            .h(ssc(32.))
+                            .rounded(ssc(8.))
+                            .text_size(tsc(14.))
+                            .text_color(p.text)
+                            .when(!closing, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |st| st.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        cx.set_global(OpenMenu(None));
+                                        cx.set_global(MenuTag(None));
+                                        let v4 = v_new.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            prompt_text("New playlist", "Playlist name", window, cx, move |name, _, cx| {
+                                                let id = store::playlist_create(&name);
+                                                store::playlist_add(id, &v4);
+                                                toast(cx, tf!("Saved to playlist “{0}”", name));
+                                            });
+                                        });
+                                        cx.refresh_windows();
+                                    })
+                            })
+                            .child(icon("plus").size(ssc(16.)).text_color(p.text))
+                            .child(div().whitespace_nowrap().child(t("New playlist…"))),
+                    ),
+            )
+            .into_any_element();
+        (est_total_h, el)
+    }
+}
+
+impl Render for ContextMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (op, s, done) = self.zoom.sample(window);
+        if done {
+            let eid = cx.entity_id();
+            window.defer(cx, move |_, cx| {
+                if matches!(&cx.global::<OpenMenu>().0, Some((_, MenuContent::Items(e))) if e.entity_id() == eid) {
+                    cx.set_global(OpenMenu(None));
+                    cx.refresh_windows();
+                }
+            });
+            return div().id("ctx-menu-root");
+        }
+        let vp = window.viewport_size();
+        let (fw, fh) = self.final_size(vp);
+        let (fx, fy) = crate::ui::place_menu(self.anchor, fw, fh, vp);
+        let (root_x, root_y) = crate::ui::zoom_rect_origin(
+            fx,
+            fy,
+            fw,
+            fh,
+            f32::from(self.anchor.x),
+            f32::from(self.anchor.y),
+            s,
+        );
+        let is_anim = s < 0.999;
+        let sc = |v: f32| px(v * s);
+        let tc = |v: f32| px(v * crate::ui::zoom_text_scale(s));
+        let record_layout = !is_anim;
+
+        let p = pal(cx);
+        let blur = store::settings_snapshot().sidebar_blur;
+        let menu_bg: Hsla = if !blur {
+            p.surface2
+        } else if p.dark {
+            hsla(0., 0., 0.12, 0.72)
+        } else {
+            p.surface2.opacity(0.78)
+        };
+        let hover_bg = if blur {
+            if p.dark { hsla(0., 0., 1., 0.10) } else { hsla(0., 0., 0., 0.08) }
+        } else {
+            p.hover
+        };
+        let divider = if p.dark { hsla(0., 0., 1., 0.12) } else { p.border };
+        let danger_fg: Hsla = if p.dark { rgb(0xf87171).into() } else { rgb(0xdc2626).into() };
+        let danger_hover: Hsla = hsla(0., 0.85, 0.60, 0.14);
+        let max_h = (vp.height - px(16.)).max(px(80.));
+        let main_cell = self.main_bounds.clone();
+        let sub_cell = self.sub_bounds.clone();
+        let open_idx = self.open_sub.as_ref().filter(|o| o.zoom.is_open()).map(|o| o.idx);
+
+        let rows = self.items.iter().enumerate().map(|(i, it)| {
+            let act = it.action.clone();
+            let has_sub = it.submenu.is_some();
+            let is_open = open_idx == Some(i);
+            let is_danger = it.danger;
+            let fg = if is_danger { danger_fg } else { p.text };
+            let hbg = if is_danger { danger_hover } else { hover_bg };
+            let row_top = self.row_tops[i].clone();
+            let mc = main_cell.clone();
+            div()
+                .flex()
+                .flex_col()
+                .when(it.divider, |d| d.child(div().my(sc(6.)).mx(sc(10.)).h(px(1.)).bg(divider)))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("mi-{i}")))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(sc(10.))
+                        .mx(sc(6.))
+                        .px(sc(10.))
+                        .h(sc(32.))
+                        .rounded(sc(8.))
+                        .cursor_pointer()
+                        .text_size(tc(14.))
+                        .text_color(fg)
+                        .when(is_open, |d| d.bg(hover_bg))
+                        .hover(move |st| st.bg(hbg))
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    if record_layout {
+                                        row_top.set(b.origin.y - mc.get().origin.y);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(icon(it.icon).size(sc(16.)).flex_none().text_color(fg))
+                        .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(it.label.clone()))
+                        .when(has_sub, |d| d.child(icon("chevron-right").size(sc(14.)).flex_none().text_color(p.text2)))
+                        .on_hover(cx.listener(move |this, h: &bool, window, cx| {
+                            this.on_row_hover(i, *h, window, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if has_sub {
+                                cx.stop_propagation();
+                                this.open_submenu_now(i, window, cx);
+                            } else {
+                                this.begin_close(cx);
+                                cx.set_global(MenuTag(None));
+                                act(window, cx);
+                                cx.refresh_windows();
+                            }
+                        })),
+                )
+        });
+
+        let main_cell_outer = self.main_bounds.clone();
+        let main_card = div()
+            .id("ctx-menu")
+            .when(self.zoom.is_open(), |d| d.occlude())
+            .relative()
+            .overflow_hidden()
+            .w(sc(fw))
+            .when(is_anim, |d| d.h(sc(fh)))
+            .opacity(op)
+            .max_h(max_h * s)
+            .rounded(sc(12.))
+            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(12.), menu_bg)))
+            .when(!blur, |d| d.bg(p.surface2).border_1().border_color(p.border))
+            .shadow_xl()
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        if record_layout {
+                            main_cell_outer.set(b);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id("ctx-menu-items")
+                    .relative()
+                    .py(sc(6.))
+                    .max_h(max_h * s)
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
+
+        let render_sub = |open: &OpenSubmenu, closing: bool, window: &mut Window, cx: &mut Context<Self>| -> Option<AnyElement> {
+            let (sop, ss, sdone) = open.zoom.sample(window);
+            if sdone {
+                return None;
+            }
+            let row_y = open.row_y;
+            let flip_left = open.flip_left;
+            let sub_open = !closing && open.zoom.is_open();
+            let (sfw, sfh, content) = match open.kind {
+                SubmenuContent::Playlists(ref v) => {
+                    let (ph, el) = Self::render_playlists_submenu(v, ss, blur, menu_bg, p, closing, cx);
+                    (240.0_f32, ph, el)
+                }
+                SubmenuContent::Download(ref dm) => {
+                    if let Some(ref ext) = open.dl_ext_zoom {
+                        ext.set((sop, ss));
+                    }
+                    (256.0_f32, 148.0_f32, div().relative().child(dm.clone()).into_any_element())
+                }
+            };
+            let vp_h = f32::from(vp.height);
+            let desired_rel = (f32::from(row_y) - 6.0).max(0.0);
+            let desired_abs = fy + desired_rel;
+            let max_abs = (vp_h - sfh - 8.0).max(8.0);
+            let final_sy_rel = desired_abs.min(max_abs).max(8.0) - fy;
+            let final_sx_rel = if flip_left { -(sfw + 6.0) } else { fw + 6.0 };
+            let origin_x_rel = if flip_left { 0.0 } else { fw };
+            let origin_y_rel = f32::from(row_y) + 16.0;
+            let (sx_rel, sy_rel) = crate::ui::zoom_rect_origin(final_sx_rel, final_sy_rel, sfw, sfh, origin_x_rel, origin_y_rel, ss);
+            let sc_cell = sub_cell.clone();
+            let record_sub = !closing && ss >= 0.999 && sub_open;
+            Some(
+                div()
+                    .id(if closing { "ctx-submenu-closing" } else { "ctx-submenu" })
+                    .when(sub_open, |d| d.occlude())
+                    .absolute()
+                    .left(px(sx_rel))
+                    .top(px(sy_rel))
+                    .opacity(sop)
+                    .when(!closing, |d| {
+                        d.child(
+                            canvas(
+                                move |b, _, _| {
+                                    if record_sub {
+                                        sc_cell.set(b);
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .on_hover(cx.listener(|this, h: &bool, _, _| {
+                            this.in_submenu = *h;
+                            if *h {
+                                this.grace_gen = this.grace_gen.wrapping_add(1);
+                            }
+                        }))
+                    })
+                    .child(content)
+                    .into_any_element(),
+            )
+        };
+
+        let closing_submenu_el = if let Some(ref closing) = self.closing_sub.take() {
+            let el = render_sub(closing, true, window, cx);
+            if el.is_some() {
+                self.closing_sub = Some(OpenSubmenu {
+                    idx: closing.idx,
+                    kind: match &closing.kind {
+                        SubmenuContent::Playlists(v) => SubmenuContent::Playlists(v.clone()),
+                        SubmenuContent::Download(dm) => SubmenuContent::Download(dm.clone()),
+                    },
+                    trigger_cursor: closing.trigger_cursor,
+                    row_y: closing.row_y,
+                    flip_left: closing.flip_left,
+                    zoom: closing.zoom,
+                    dl_ext_zoom: closing.dl_ext_zoom.clone(),
+                });
+            }
+            el
+        } else {
+            None
+        };
+        let submenu_el = if let Some(ref open) = self.open_sub.take() {
+            let el = render_sub(open, false, window, cx);
+            if el.is_some() {
+                self.open_sub = Some(OpenSubmenu {
+                    idx: open.idx,
+                    kind: match &open.kind {
+                        SubmenuContent::Playlists(v) => SubmenuContent::Playlists(v.clone()),
+                        SubmenuContent::Download(dm) => SubmenuContent::Download(dm.clone()),
+                    },
+                    trigger_cursor: open.trigger_cursor,
+                    row_y: open.row_y,
+                    flip_left: open.flip_left,
+                    zoom: open.zoom,
+                    dl_ext_zoom: open.dl_ext_zoom.clone(),
+                });
+            } else {
+                self.sub_bounds.set(Bounds::default());
+            }
+            el
+        } else {
+            self.sub_bounds.set(Bounds::default());
+            None
+        };
+
+        let mb_alpha = crate::ui::zoom_motion_blur_alpha(s);
+        let ghost = (mb_alpha > 0.01).then(|| {
+            let g_dx = (f32::from(self.anchor.x) - root_x) * 0.06;
+            let g_dy = (f32::from(self.anchor.y) - root_y) * 0.06;
+            div()
+                .absolute()
+                .left(px(g_dx))
+                .top(px(g_dy))
+                .w(sc(fw))
+                .h(sc(fh))
+                .rounded(sc(12.))
+                .bg(menu_bg.opacity(mb_alpha))
+        });
+        div()
+            .id("ctx-menu-root")
+            .absolute()
+            .left(px(root_x))
+            .top(px(root_y))
+            .children(ghost)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                this.last_mouse = ev.position;
+            }))
+            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                // Always listen to the mouse: if already closing, dismiss right away.
+                if this.zoom.is_closing() {
+                    let eid = cx.entity_id();
+                    if matches!(&cx.global::<OpenMenu>().0, Some((_, MenuContent::Items(e))) if e.entity_id() == eid) {
+                        cx.set_global(OpenMenu(None));
+                    }
+                    cx.set_global(MenuTag(None));
+                    cx.refresh_windows();
+                    return;
+                }
+                if let Some(ref open) = this.open_sub {
+                    if open.zoom.is_open() {
+                        if this.sub_bounds.get().contains(&ev.position) {
+                            return;
+                        }
+                        if let SubmenuContent::Download(ref dm) = open.kind {
+                            if dm.read(cx).sub_bounds.get().contains(&ev.position) {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let tag = cx.try_global::<MenuTag>().and_then(|t| t.0.clone());
+                if let Some(t) = tag {
+                    cx.set_global(MenuClosedAt(Some((t, std::time::Instant::now()))));
+                }
+                cx.set_global(MenuTag(None));
+                this.begin_close(cx);
+            }))
+            .child(main_card)
+            .children(closing_submenu_el)
+            .children(submenu_el)
+    }
+}
+
 pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
     cx.set_global(MenuTag(None));
     cx.set_global(MenuWindow(Some(window.window_handle())));
-    cx.set_global(OpenMenu(Some((pos, MenuContent::Items(items)))));
+    let view = cx.new(|_| ContextMenuView::new(pos, items));
+    cx.set_global(OpenMenu(Some((pos, MenuContent::Items(view)))));
     cx.refresh_windows();
 }
 
@@ -466,7 +1326,8 @@ pub fn open_menu_tagged(tag: impl Into<SharedString>, pos: Point<Pixels>, items:
         return;
     }
     cx.set_global(MenuWindow(Some(window.window_handle())));
-    cx.set_global(OpenMenu(Some((pos, MenuContent::Items(items)))));
+    let view = cx.new(|_| ContextMenuView::new(pos, items));
+    cx.set_global(OpenMenu(Some((pos, MenuContent::Items(view)))));
     cx.refresh_windows();
 }
 
@@ -701,6 +1562,8 @@ struct Tab {
     player: Option<Entity<Player>>,
     last_active: std::time::Instant,
     search_query: String,
+    preview_thumb: Option<(Arc<RenderImage>, f32)>,
+    bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 impl Tab {
@@ -718,8 +1581,147 @@ impl Tab {
             player: None,
             last_active: std::time::Instant::now(),
             search_query,
+            preview_thumb: None,
+            bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
         }
     }
+}
+
+#[cfg(windows)]
+fn capture_page_snapshot(window: &Window, clip: Bounds<Pixels>) -> Option<(Arc<RenderImage>, f32)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[repr(C)]
+    struct PointW { x: i32, y: i32 }
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ClientToScreen(hwnd: isize, lp_point: *mut PointW) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+        fn BitBlt(hdc: isize, x: i32, y: i32, cx: i32, cy: i32, hdc_src: isize, x1: i32, y1: i32, rop: u32) -> i32;
+        fn GetDIBits(hdc: isize, hbm: isize, start: u32, c_lines: u32, lpv_bits: *mut u8, lpbmi: *mut BitmapInfo, usage: u32) -> i32;
+    }
+    let scale = window.scale_factor();
+    let sw = (f32::from(clip.size.width) * scale).round() as i32;
+    let sh = (f32::from(clip.size.height) * scale).round() as i32;
+    if sw < 64 || sh < 64 {
+        return None;
+    }
+    let hwnd = match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => w.hwnd.get(),
+        _ => return None,
+    };
+    let mut pt = PointW {
+        x: (f32::from(clip.origin.x) * scale).round() as i32,
+        y: (f32::from(clip.origin.y) * scale).round() as i32,
+    };
+    const SRCCOPY: u32 = 0x00CC0020;
+    const MAX_W: f32 = 320.0;
+    const MAX_H: f32 = 220.0;
+    let aspect = (sw as f32 / sh as f32).clamp(0.4, 3.0);
+    let (dst_w, dst_h) = if aspect >= MAX_W / MAX_H {
+        (MAX_W.round() as usize, (MAX_W / aspect).round().clamp(64.0, MAX_H) as usize)
+    } else {
+        ((MAX_H * aspect).round().clamp(64.0, MAX_W) as usize, MAX_H.round() as usize)
+    };
+    unsafe {
+        if ClientToScreen(hwnd, &mut pt) == 0 {
+            return None;
+        }
+        let hdc_screen = GetDC(0);
+        if hdc_screen == 0 {
+            return None;
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(hdc_screen, sw, sh);
+        if hdc_mem == 0 || hbm == 0 {
+            if hbm != 0 { DeleteObject(hbm); }
+            if hdc_mem != 0 { DeleteDC(hdc_mem); }
+            ReleaseDC(0, hdc_screen);
+            return None;
+        }
+        let old = SelectObject(hdc_mem, hbm);
+        let ok = BitBlt(hdc_mem, 0, 0, sw, sh, hdc_screen, pt.x, pt.y, SRCCOPY) != 0;
+        let mut out_rgba = vec![0u8; dst_w * dst_h * 4];
+        let mut captured = false;
+        if ok {
+            let mut src = vec![0u8; (sw as usize) * (sh as usize) * 4];
+            let mut bi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: sw,
+                    bi_height: -sh, // top-down
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            if GetDIBits(hdc_mem, hbm, 0, sh as u32, src.as_mut_ptr(), &mut bi, 0) > 0 {
+                // Downscale BGRA preserving exact aspect ratio (no stretching)
+                let src_w = sw as usize;
+                let src_h = sh as usize;
+                for y in 0..dst_h {
+                    let sy = (y * src_h) / dst_h;
+                    for x in 0..dst_w {
+                        let sx = (x * src_w) / dst_w;
+                        let si = (sy * src_w + sx) * 4;
+                        let di = (y * dst_w + x) * 4;
+                        out_rgba[di] = src[si]; // B
+                        out_rgba[di + 1] = src[si + 1]; // G
+                        out_rgba[di + 2] = src[si + 2]; // R
+                        out_rgba[di + 3] = 255;
+                    }
+                }
+                captured = true;
+            }
+        }
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(0, hdc_screen);
+        if !captured {
+            return None;
+        }
+        let buf = image::RgbaImage::from_raw(dst_w as u32, dst_h as u32, out_rgba)?;
+        Some((Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])), dst_w as f32 / dst_h as f32))
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_page_snapshot(_window: &Window, _clip: Bounds<Pixels>) -> Option<(Arc<RenderImage>, f32)> {
+    None
 }
 
 /// At most this many tabs; more would only hold pages nobody looks at.
@@ -994,6 +1996,8 @@ pub struct AppView {
     next_tab_id: u64,
     independent_tab_playback: bool,
     pub route: Route,
+    /// Keeps the current WatchPage alive while minimized to the mini player.
+    cached_watch: Option<(String, AnyView)>,
     /// space is down: released quickly it toggles pause, held it plays at 2x
     space_down: bool,
     page: AnyView,
@@ -1051,9 +2055,121 @@ pub struct AppView {
     removing_dl: std::collections::HashMap<u64, (std::time::Instant, bool)>,
     /// downloads dropdown under the topbar button
     dl_panel: bool,
+    dl_panel_zoom: crate::ui::MenuZoom,
+    dl_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
     tab_drag: Option<(u64, Point<Pixels>, Point<Pixels>, bool)>,
+    tab_hover: Option<u64>,
+    tab_hover_target: Option<u64>,
+    tab_close_hover: Option<u64>,
+    tab_hover_gen: u64,
+    tab_swap: Option<(u64, u64, std::time::Instant)>,
+    tab_add_anims: std::collections::HashMap<u64, std::time::Instant>,
+    closing_tabs: Vec<(Route, String, u64, bool, Option<f32>, std::time::Instant)>,
+    /// `(opening, started_at)` when the whole tab dock appears/hides (1 <-> 2 tabs).
+    tab_dock_anim: Option<(bool, std::time::Instant)>,
+}
+
+fn measure_tab_width(label: &str, pinned: bool, window: &Window) -> f32 {
+    let font_size = px(0.875 * f32::from(window.rem_size()));
+    let font = window.text_style().font();
+    let text_w = f32::from(
+        window
+            .text_system()
+            .shape_line(
+                SharedString::from(label.to_string()),
+                font_size,
+                &[TextRun {
+                    len: label.len(),
+                    font,
+                    color: hsla(0., 0., 1., 1.),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width,
+    );
+    // pl(12) + icon(16) + mr(8) = 36.0; right overhead is pr(12) (or pin slot + gap = 28.0).
+    let right_overhead = if pinned { 28.0 } else { 12.0 };
+    let min_w = if pinned { 96.0 } else { 110.0 };
+    let max_w = if pinned { 160.0 } else { 220.0 };
+    (36.0 + text_w + right_overhead).clamp(min_w, max_w)
+}
+
+fn render_faded_tab_label(
+    label: String,
+    avail_w: f32,
+    color: Hsla,
+    fade_end: bool,
+    window: &Window,
+) -> AnyElement {
+    let font_size = px(0.875 * f32::from(window.rem_size()));
+    let font = window.text_style().font();
+    let shaped = window.text_system().shape_line(
+        SharedString::from(label.clone()),
+        font_size,
+        &[TextRun {
+            len: label.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let overflows = f32::from(shaped.width) > avail_w;
+    if !fade_end && !overflows {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_sm()
+            .text_color(color)
+            .child(label)
+            .into_any_element();
+    }
+    // Keep only characters that fit cleanly inside `avail_w` so the last glyph isn't hard-clipped.
+    let target_w = px(avail_w.max(0.));
+    let mut visible_end = label.len();
+    for (idx, ch) in label.char_indices() {
+        let next_idx = idx + ch.len_utf8();
+        if shaped.x_for_index(next_idx) > target_w {
+            visible_end = if idx > 0 { idx } else { next_idx.min(label.len()) };
+            break;
+        }
+    }
+    let visible = &label[..visible_end];
+    let char_ranges: Vec<std::ops::Range<usize>> = visible
+        .char_indices()
+        .map(|(i, c)| i..i + c.len_utf8())
+        .collect();
+    let n = char_ranges.len();
+    // Use GPUI's `fade_out` (alpha multiplier) instead of `color` (which blends over opaque base color).
+    let fade_outs: &[f32] = &[0.92, 0.76, 0.54, 0.32, 0.12];
+    let fade_count = fade_outs.len().min(n);
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::with_capacity(fade_count);
+    for k in 0..fade_count {
+        let char_i = n - 1 - k;
+        highlights.push((
+            char_ranges[char_i].clone(),
+            HighlightStyle { fade_out: Some(fade_outs[k]), ..Default::default() },
+        ));
+    }
+    highlights.sort_by_key(|(r, _)| r.start);
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_sm()
+        .text_color(color)
+        .child(StyledText::new(visible.to_string()).with_highlights(highlights))
+        .into_any_element()
 }
 
 impl AppView {
@@ -1210,6 +2326,8 @@ impl AppView {
                 super::history::refresh_current(cx, false);
             } else {
                 this.space_down = false;
+                this.main_view.update(cx, |v, cx| v.finish_pointer_press(cx));
+                this.mini_view.update(cx, |v, cx| v.finish_pointer_press(cx));
                 player(cx).update(cx, |p, cx| {
                     p.end_boost();
                     cx.notify();
@@ -1368,8 +2486,19 @@ impl AppView {
             next_tab_id,
             independent_tab_playback,
             had_mini_video: false,
+            dl_panel_zoom: crate::ui::MenuZoom::closed(),
+            dl_btn_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             tab_drag: None,
+            tab_hover: None,
+            tab_hover_target: None,
+            tab_close_hover: None,
+            tab_hover_gen: 0,
+            tab_swap: None,
+            tab_add_anims: std::collections::HashMap::new(),
+            closing_tabs: Vec::new(),
+            tab_dock_anim: None,
             route: start,
+            cached_watch: None,
             page,
             history: Vec::new(),
             forward: Vec::new(),
@@ -1827,7 +2956,7 @@ impl AppView {
                                 .flex()
                                 .gap_2()
                                 .child(cancel)
-                                .child(pill("si-open", Some("external-link"), "Open browser", cx).bg(p.link).text_color(white()).on_click(
+                                .child(pill("si-open", Some("external-link"), "Open browser", cx).bg(p.accent).text_color(white()).on_click(
                                     cx.listener(|this, _, _, cx| this.open_sign_in_browser(cx)),
                                 )),
                         ),
@@ -1917,7 +3046,7 @@ impl AppView {
                 .pt_2()
                 .child(
                     pill("sw-add", Some("plus"), "Add account", cx)
-                        .bg(p.link)
+                        .bg(p.accent)
                         .text_color(white())
                         .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx))),
                 ),
@@ -1934,6 +3063,7 @@ impl AppView {
         self.dialog = None;
         self.drawer_open = false;
         self.dl_panel = false;
+        self.cached_watch = None;
         self.show_suggestions = false;
         self.sel_suggestion = None;
         self.history_suggestions.clear();
@@ -2075,9 +3205,25 @@ impl AppView {
         if route == Route::Home && !self.search.read(cx).value().is_empty() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let page = build_page(&route, window, cx);
+        let page = match &route {
+            Route::Watch { id, .. } => {
+                if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) {
+                    self.cached_watch.take().unwrap().1
+                } else {
+                    self.cached_watch = None;
+                    build_page(&route, window, cx)
+                }
+            }
+            _ => build_page(&route, window, cx),
+        };
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
+        if let Route::Watch { id, .. } = &old_route {
+            self.cached_watch = Some((id.clone(), old_page.clone()));
+        }
+        if let Some(old_thumb) = self.tabs.get_mut(self.active_tab).and_then(|t| t.preview_thumb.take()) {
+            cx.drop_image(old_thumb.0, None);
+        }
         pause_short_on_leave(&old_route, &self.route, cx);
         // Drop WatchPage/ShortsPage entities immediately on leave and keep cached views bounded
         Self::push_history_entry(&mut self.history, old_route, old_page);
@@ -2102,9 +3248,16 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let was_visible = self.tab_bar_visible();
         // right after the current tab, like a browser
         let at = self.active_tab + 1;
         self.tabs.insert(at, Tab::new(id, route, false));
+        if crate::ui::animations_enabled() {
+            self.tab_add_anims.insert(id, std::time::Instant::now());
+            if !was_visible && self.tab_bar_visible() {
+                self.tab_dock_anim = Some((true, std::time::Instant::now()));
+            }
+        }
         if switch {
             self.switch_tab(at, window, cx);
         } else {
@@ -2146,6 +3299,7 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let was_visible = self.tab_bar_visible();
         let at = self.active_tab + 1;
         let mut tab = Tab::new(id, route, false);
         if self.independent_tab_playback {
@@ -2155,7 +3309,36 @@ impl AppView {
             tab.player = Some(pip_player);
         }
         self.tabs.insert(at, tab);
+        if crate::ui::animations_enabled() {
+            self.tab_add_anims.insert(id, std::time::Instant::now());
+            if !was_visible && self.tab_bar_visible() {
+                self.tab_dock_anim = Some((true, std::time::Instant::now()));
+            }
+        }
         self.switch_tab(at, window, cx);
+    }
+
+    fn capture_active_tab_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.drawer_open || cx.try_global::<OpenMenu>().is_some_and(|m| m.0.is_some()) {
+            return;
+        }
+        let Some(mut clip) = cx.try_global::<crate::ui::slot::PageClip>().and_then(|c| c.0.get()) else {
+            return;
+        };
+        let is_shorts = matches!(self.route, Route::Shorts(_));
+        let dock_bottom = if super::music::on(cx) && !is_shorts { px(84.) } else { px(16.) };
+        let vp_h = window.viewport_size().height;
+        let max_bottom = (vp_h - dock_bottom - px(52.)).max(px(0.));
+        if clip.origin.y + clip.size.height > max_bottom {
+            clip.size.height = (max_bottom - clip.origin.y).max(px(0.));
+        }
+        if let Some(new_thumb) = capture_page_snapshot(window, clip) {
+            if let Some(cur) = self.tabs.get_mut(self.active_tab) {
+                if let Some(old) = cur.preview_thumb.replace(new_thumb) {
+                    cx.drop_image(old.0, None);
+                }
+            }
+        }
     }
 
     pub fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2165,9 +3348,20 @@ impl AppView {
         cx.set_global(OpenMenu(None));
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
+        let was_hovering_tab = self.tab_hover.is_some();
+        let was_drawer_open = self.drawer_open;
+        if !was_hovering_tab && !was_drawer_open {
+            self.capture_active_tab_snapshot(window, cx);
+        }
+        let prev_id = self.tabs[self.active_tab].id;
+        let next_id = self.tabs[index].id;
+        self.tab_swap = Some((prev_id, next_id, std::time::Instant::now()));
+        self.tab_hover = None;
+        self.tab_hover_target = None;
+        self.tab_close_hover = None;
+        self.tab_hover_gen = self.tab_hover_gen.wrapping_add(1);
         self.drawer_open = false;
         self.sidebar_animate = false;
-        // park the shown tab
         let cur_search = self.search.read(cx).value().to_string();
         let cur = &mut self.tabs[self.active_tab];
         cur.route = self.route.clone();
@@ -2298,7 +3492,29 @@ impl AppView {
             let to = if index + 1 < self.tabs.len() { index + 1 } else { index - 1 };
             self.switch_tab(to, window, cx);
         }
+        let was_visible = self.tab_bar_visible();
         let tab = self.tabs.remove(index);
+        if crate::ui::animations_enabled() {
+            let route = tab.route.clone();
+            let label = Self::tab_label(&route, tab.player.as_ref(), cx);
+            let rendered_w = f32::from(tab.bounds.get().size.width);
+            let init_w = (rendered_w > 1.0).then_some(rendered_w);
+            self.tab_add_anims.remove(&tab.id);
+            self.closing_tabs.push((route, label, tab.id, tab.pinned, init_w, std::time::Instant::now()));
+            if was_visible && !self.tab_bar_visible() {
+                self.tab_dock_anim = Some((false, std::time::Instant::now()));
+            }
+        }
+        if let Some(old) = tab.preview_thumb {
+            cx.drop_image(old.0, None);
+        }
+        if self.tab_hover == Some(tab.id) {
+            self.tab_hover = None;
+        }
+        if self.tab_hover_target == Some(tab.id) {
+            self.tab_hover_target = None;
+            self.tab_hover_gen = self.tab_hover_gen.wrapping_add(1);
+        }
         if let Some(player) = tab.player {
             if crate::ui::pip::owner(cx).as_ref() == Some(&player) {
                 if let Some(pip) = crate::ui::pip::handle(cx) {
@@ -2392,19 +3608,23 @@ impl AppView {
         }
     }
 
-    fn tab_icon(route: &Route) -> &'static str {
+    fn tab_icon_pair(route: &Route) -> (&'static str, &'static str) {
         match route {
-            Route::Home | Route::Explore(_) => "house",
-            Route::Shorts(_) => "zap",
-            Route::Subscriptions | Route::Channels => "tv",
-            Route::History => "history",
-            Route::Library | Route::LocalPlaylist(_) | Route::Playlist(_) => "list-video",
-            Route::Search(_) => "search",
-            Route::Channel(_) => "circle-user",
-            Route::Watch { .. } => "play",
-            Route::Settings => "settings",
-            Route::Downloads => "download",
+            Route::Home | Route::Explore(_) => ("house", "ms-house-fill"),
+            Route::Shorts(_) => ("zap", "zap-fill"),
+            Route::Subscriptions | Route::Channels => ("tv", "tv-fill"),
+            Route::History => ("history", "ms-history-fill"),
+            Route::Library | Route::LocalPlaylist(_) | Route::Playlist(_) => ("list-video", "ms-list-video-fill"),
+            Route::Search(_) => ("search", "search"),
+            Route::Channel(_) => ("circle-user", "circle-user-fill"),
+            Route::Watch { .. } => ("play", "play-fill"),
+            Route::Settings => ("settings", "settings-fill"),
+            Route::Downloads => ("download", "download-fill"),
         }
+    }
+
+    fn tab_icon(route: &Route) -> &'static str {
+        Self::tab_icon_pair(route).0
     }
 
     fn save_pinned_tabs(&self) {
@@ -2430,21 +3650,46 @@ impl AppView {
         self.tabs.len() >= 2 || store::settings_snapshot().always_show_tab_bar
     }
 
-    fn render_tabs(&mut self, bottom_offset: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.tab_bar_visible() {
-            return None;
-        }
+    fn render_tabs(&mut self, bottom_offset: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let should_show = self.tab_bar_visible();
+        let (dock_op, dock_sc, dock_lift, dock_active) = match self.tab_dock_anim {
+            Some((opening, at)) if crate::ui::animations_enabled() => {
+                let elapsed = at.elapsed().as_secs_f32();
+                let dur = if opening { 0.18 } else { 0.20 };
+                if elapsed < dur {
+                    window.on_next_frame(|w, _| w.refresh());
+                    let raw = (elapsed / dur).clamp(0.0, 1.0);
+                    if opening {
+                        let u = 1.0 - (1.0 - raw).powi(3);
+                        (u, 0.70 + 0.30 * u, (1.0 - u) * -8.0, true)
+                    } else {
+                        let u = raw * raw * raw;
+                        (1.0 - u, 1.0 - 0.30 * u, -u * 8.0, true)
+                    }
+                } else {
+                    self.tab_dock_anim = None;
+                    if should_show { (1.0, 1.0, 0.0, true) } else { return None; }
+                }
+            }
+            _ => {
+                if should_show { (1.0, 1.0, 0.0, false) } else { return None; }
+            }
+        };
+        let _ = dock_active;
+        // Prune finished tab add/close animations.
+        self.tab_add_anims.retain(|_, at| at.elapsed().as_secs_f32() < 0.24);
+        self.closing_tabs.retain(|(_, _, _, _, _, at)| at.elapsed().as_secs_f32() < 0.22);
         let p = pal(cx);
         let blur = store::settings_snapshot().sidebar_blur;
         let dock_bg: Hsla = if !blur {
             p.surface2
         } else if p.dark {
-            hsla(0., 0., 0.11, 0.72)
+            hsla(0., 0., 0.11, 0.74)
         } else {
-            p.surface2.opacity(0.78)
+            p.surface2.opacity(0.80)
         };
-        let dock_border: Hsla = if p.dark { hsla(0., 0., 1., 0.14) } else { p.border };
-        let active_bg: Hsla = if p.dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.08) };
+        let dock_div: Hsla = if p.dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
+        let active_bg: Hsla = if p.dark { hsla(0., 0., 1., 0.14) } else { hsla(0., 0., 0., 0.09) };
         let inactive_hover: Hsla = if p.dark { hsla(0., 0., 1., 0.08) } else { hsla(0., 0., 0., 0.06) };
         let inactive_text: Hsla = if p.dark { hsla(0., 0., 0.90, 0.85) } else { p.text2 };
         let mut strip = div()
@@ -2460,23 +3705,95 @@ impl AppView {
             let pinned = self.tabs[i].pinned;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
             let id = self.tabs[i].id;
+            let tb = self.tabs[i].bounds.clone();
             let label = Self::tab_label(&route, self.tabs[i].player.as_ref(), cx);
+            let show_close = !pinned && (active || self.tab_hover_target == Some(id));
+            let target_w = measure_tab_width(&label, pinned, window);
+            let (add_w_u, add_pop_op, add_pop_sc) = match self.tab_add_anims.get(&id).copied() {
+                Some(at) if crate::ui::animations_enabled() => {
+                    let e = at.elapsed().as_secs_f32();
+                    if e < 0.24 {
+                        window.on_next_frame(|w, _| w.refresh());
+                    }
+                    let wr = (e / 0.24).clamp(0.0, 1.0);
+                    let w_u = 1.0 - (1.0 - wr).powi(5); // easeOutQuint
+                    let pr = (e / 0.18).clamp(0.0, 1.0);
+                    let p_u = 1.0 - (1.0 - pr).powi(3);
+                    (w_u, p_u, 0.70 + 0.30 * p_u)
+                }
+                _ => (1.0, 1.0, 1.0),
+            };
+            let _ = add_pop_sc;
             strip = strip.child(
                 div()
                     .id(("tab", id))
+                    .relative()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
                     .h(px(32.))
-                    .pl_3()
-                    .pr_1p5()
-                    .min_w(if pinned { px(96.) } else { px(110.) })
-                    .max_w(if pinned { px(160.) } else { px(195.) })
-                    .rounded_full()
+                    .pl(px(12. * add_w_u))
+                    .pr(px(if pinned { 6. } else { 12. } * add_w_u))
+                    .w(px(target_w * add_w_u))
+                    .opacity(add_pop_op)
+                    .rounded(px(10.))
+                    .overflow_hidden()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(active_bg).border_1().border_color(p.accent.opacity(0.7)))
+                    .when(active, |d| d.bg(active_bg))
                     .when(!active, |d| d.hover(move |d| d.bg(inactive_hover)))
+                    .child(canvas(move |b, _, _| tb.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .on_hover(cx.listener(move |this, h: &bool, window, cx| {
+                        if *h {
+                            let target_changed = this.tab_hover_target != Some(id);
+                            this.tab_hover_target = Some(id);
+                            if this.tab_hover == Some(id) {
+                                if target_changed {
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if this.tab_hover.is_some() {
+                                this.tab_hover = Some(id);
+                                cx.notify();
+                                return;
+                            }
+                            if target_changed {
+                                cx.notify();
+                            }
+                            this.tab_hover_gen = this.tab_hover_gen.wrapping_add(1);
+                            let serial = this.tab_hover_gen;
+                            let wh = window.window_handle();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                                let _ = cx.update(|cx| {
+                                    let _ = wh.update(cx, |_, window, cx| {
+                                        let _ = this.update(cx, |a, cx| {
+                                            if a.tab_hover_gen == serial && a.tab_hover_target == Some(id) {
+                                                a.capture_active_tab_snapshot(window, cx);
+                                                a.tab_hover = Some(id);
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                });
+                            })
+                            .detach();
+                        } else {
+                            let mut changed = false;
+                            if this.tab_hover_target == Some(id) {
+                                this.tab_hover_target = None;
+                                this.tab_hover_gen = this.tab_hover_gen.wrapping_add(1);
+                                changed = true;
+                            }
+                            if this.tab_hover == Some(id) {
+                                this.tab_hover = None;
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, _| {
@@ -2541,18 +3858,35 @@ impl AppView {
                             open_menu(ev.position, items, window, cx);
                         }),
                     )
-                    .child(icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { inactive_text }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_sm()
-                            .text_color(if active { p.text } else { inactive_text })
-                            .child(label),
+                            .flex_none()
+                            .mr_2()
+                            .child({
+                                let (outline, filled_name) = Self::tab_icon_pair(&route);
+                                let swap_u = match self.tab_swap {
+                                    Some((prev_id, next_id, at)) if (prev_id == id || next_id == id) && crate::ui::animations_enabled() => {
+                                        let raw = (at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+                                        if raw < 1.0 {
+                                            window.on_next_frame(|w, _| w.refresh());
+                                        } else {
+                                            self.tab_swap = None;
+                                        }
+                                        raw
+                                    }
+                                    _ => 1.0,
+                                };
+                                crate::ui::icon_swap(outline, filled_name, active, swap_u, px(16.), if active { p.accent } else { inactive_text })
+                            }),
                     )
+                    .child({
+                        let text_color = if active { p.text } else { inactive_text };
+                        // Overlay close button sits at right(5..27). Fade text only where it
+                        // reaches near/under the close button or overflows the tab edge.
+                        let right_reserve = if pinned { 28.0 } else if show_close { 30.0 } else { 12.0 };
+                        let avail_w = (target_w - 36.0 - right_reserve).max(16.0);
+                        render_faded_tab_label(label, avail_w, text_color, false, window)
+                    })
                     .when(pinned, |d| {
                         d.child(
                             div()
@@ -2564,21 +3898,36 @@ impl AppView {
                                 .child(icon("pin").size_3p5().text_color(p.accent)),
                         )
                     })
-                    .when(!pinned, |d| {
+                    .when(show_close, |d| {
                         d.child(
                             div()
                                 .id(("tab-close", id))
+                                .absolute()
+                                .right(px(5.))
+                                .top(px(5.))
                                 .flex()
-                                .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(20.))
-                                .rounded_full()
+                                .size(px(22.))
+                                .rounded(px(7.))
+                                .tooltip(sidebar_tooltip("Close tab", None))
                                 .hover(move |d| d.bg(inactive_hover))
+                                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                    if *h {
+                                        if this.tab_close_hover != Some(id) {
+                                            this.tab_close_hover = Some(id);
+                                            cx.notify();
+                                        }
+                                    } else if this.tab_close_hover == Some(id) {
+                                        this.tab_close_hover = None;
+                                        cx.notify();
+                                    }
+                                }))
                                 .child(icon("x").size_3p5().text_color(inactive_text))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
+                                    this.tab_close_hover = None;
                                     if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                                         this.close_tab(i, window, cx);
                                     }
@@ -2587,6 +3936,37 @@ impl AppView {
                     }),
             );
         }
+        // Render outgoing closing tabs from their exact pre-close width (reverse easeOutQuint shrink + fade).
+        for (c_route, c_label, c_id, c_pinned, c_width, c_at) in &self.closing_tabs {
+            let e = c_at.elapsed().as_secs_f32();
+            if e < 0.22 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+            let raw = (e / 0.22).clamp(0.0, 1.0);
+            let w_u = 1.0 - (1.0 - (1.0 - raw)).powi(5); // reverse easeOutQuint
+            let c_op = 1.0 - raw * raw * raw;
+            let base_w = c_width.unwrap_or_else(|| measure_tab_width(c_label, *c_pinned, window));
+            let (outline, _) = Self::tab_icon_pair(c_route);
+            strip = strip.child(
+                div()
+                    .id(("tab-closing", *c_id))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(32.))
+                    .w(px((base_w * w_u).max(0.0)))
+                    .pl(px(12. * w_u))
+                    .pr(px(12. * w_u))
+                    .opacity(c_op)
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .child(div().flex_none().mr_2().child(icon(outline).size(px(16.)).text_color(inactive_text)))
+                    .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_sm().text_color(inactive_text).child(c_label.clone())),
+            );
+        }
+        let dock_pad_x = px(6. * dock_sc);
+        let dock_h = px(44. * dock_sc);
+        let _ = dock_h;
         let dock = div()
             .id("tab-dock")
             .occlude()
@@ -2595,11 +3975,10 @@ impl AppView {
             .items_center()
             .max_w(relative(0.86))
             .overflow_hidden()
-            .rounded_full()
-            .border_1()
-            .border_color(dock_border)
+            .opacity(dock_op)
+            .rounded(px(16. * dock_sc))
             .shadow_2xl()
-            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(18.), dock_bg)))
+            .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(16.), dock_bg)))
             .when(!blur, |d| d.bg(dock_bg))
             .child(
                 div()
@@ -2607,11 +3986,11 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .px_2()
-                    .py_1p5()
+                    .px(dock_pad_x)
+                    .py(px(6. * dock_sc))
                     .min_w_0()
                     .child(strip)
-                    .child(div().flex_none().w(px(1.)).h(px(18.)).mx_1().bg(dock_border))
+                    .child(div().flex_none().w(px(1.)).h(px(18. * dock_sc)).mx_1().bg(dock_div))
                     .child(
                         div()
                             .id("tab-new")
@@ -2619,23 +3998,91 @@ impl AppView {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .size(px(30.))
-                            .rounded_full()
+                            .size(px(32. * dock_sc))
+                            .rounded(px(10. * dock_sc))
                             .cursor_pointer()
                             .hover(move |d| d.bg(inactive_hover))
-                            .child(icon("plus").size_4().text_color(p.text2))
+                            .child(icon("plus").size(px(16. * dock_sc)).text_color(p.text2))
                             .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                     ),
             );
+        let preview_card = self.tab_hover.and_then(|hid| {
+            let idx = self.tabs.iter().position(|t| t.id == hid)?;
+            let tab = &self.tabs[idx];
+            let route = if idx == self.active_tab { self.route.clone() } else { tab.route.clone() };
+            let title = Self::tab_label(&route, tab.player.as_ref(), cx);
+            let thumb = tab.preview_thumb.clone();
+            let fallback_url = tab.player.as_ref().and_then(|pl| pl.read(cx).video.as_ref().map(|v| v.thumbnail.clone()));
+            let b = tab.bounds.get();
+            let vp_w = cx.global::<UiState>().viewport.width;
+            let (img_w, img_h) = match &thumb {
+                Some((_, aspect)) => {
+                    let a = (*aspect).clamp(0.4, 3.0);
+                    if a >= 240.0 / 180.0 {
+                        (240.0, (240.0 / a).clamp(90.0, 180.0))
+                    } else {
+                        ((180.0 * a).clamp(120.0, 240.0), 180.0)
+                    }
+                }
+                None => (228.0, 128.0),
+            };
+            let card_w = px(img_w + 20.);
+            let center_x = if f32::from(b.size.width) > 1.0 {
+                b.origin.x + b.size.width * 0.5
+            } else {
+                vp_w * 0.5
+            };
+            let left = (center_x - card_w * 0.5).clamp(px(8.), (vp_w - card_w - px(8.)).max(px(8.)));
+            let img_box = div()
+                .w(px(img_w))
+                .h(px(img_h))
+                .rounded_lg()
+                .overflow_hidden()
+                .bg(p.surface)
+                .child(match (thumb, fallback_url) {
+                    (Some((timg, _)), _) => img(timg).size_full().rounded_lg().object_fit(ObjectFit::Contain).into_any_element(),
+                    (None, Some(url)) if !url.is_empty() => img(SharedString::from(url)).size_full().rounded_lg().object_fit(ObjectFit::Cover).into_any_element(),
+                    _ => div().size_full().flex().items_center().justify_center().child(icon(Self::tab_icon(&route)).size_8().text_color(p.text3)).into_any_element(),
+                });
+            Some(
+                div()
+                    .id("tab-preview-card")
+                    .absolute()
+                    .bottom(bottom_offset + px(54.))
+                    .left(left)
+                    .w(card_w)
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .shadow_2xl()
+                    .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(14.), dock_bg)))
+                    .when(!blur, |d| d.bg(dock_bg))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_2p5()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(title))
+                            .child(img_box),
+                    ),
+            )
+        });
         Some(
             div()
                 .absolute()
-                .bottom(bottom_offset)
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(dock)
+                .inset_0()
+                .children(preview_card)
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(bottom_offset + px(dock_lift))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(dock),
+                )
                 .into_any_element(),
         )
     }
@@ -2672,9 +4119,17 @@ impl AppView {
         if let Some((r, p)) = self.history.pop() {
             crate::ui::slot::clear_slot(cx);
             crate::ui::image_cache::on_navigate(cx);
-            let next_page = p.unwrap_or_else(|| build_page(&r, window, cx));
+            let next_page = p.unwrap_or_else(|| match &r {
+                Route::Watch { id, .. } if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) => {
+                    self.cached_watch.take().unwrap().1
+                }
+                _ => build_page(&r, window, cx),
+            });
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, next_page);
+            if let Route::Watch { id, .. } = &cur_r {
+                self.cached_watch = Some((id.clone(), cur_p.clone()));
+            }
             pause_short_on_leave(&cur_r, &self.route, cx);
             Self::push_history_entry(&mut self.forward, cur_r, cur_p);
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
@@ -2696,9 +4151,17 @@ impl AppView {
         if let Some((r, p)) = self.forward.pop() {
             crate::ui::slot::clear_slot(cx);
             crate::ui::image_cache::on_navigate(cx);
-            let next_page = p.unwrap_or_else(|| build_page(&r, window, cx));
+            let next_page = p.unwrap_or_else(|| match &r {
+                Route::Watch { id, .. } if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) => {
+                    self.cached_watch.take().unwrap().1
+                }
+                _ => build_page(&r, window, cx),
+            });
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, next_page);
+            if let Route::Watch { id, .. } = &cur_r {
+                self.cached_watch = Some((id.clone(), cur_p.clone()));
+            }
             pause_short_on_leave(&cur_r, &self.route, cx);
             Self::push_history_entry(&mut self.history, cur_r, cur_p);
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
@@ -2827,6 +4290,7 @@ impl AppView {
         let pending = crate::downloads::has_pending_start(cx);
         let pulse = crate::downloads::pulse_progress(window, pending);
         let pulse_wave = pulse.map(|t| (t * std::f32::consts::PI).sin()).unwrap_or(0.0);
+        let btn_bounds_cell = self.dl_btn_bounds.clone();
         let mut btn = div()
             .id("dl")
             .relative()
@@ -2835,15 +4299,21 @@ impl AppView {
             .items_center()
             .justify_center()
             .size_10()
-            .rounded_full()
+            .rounded(px(10.))
             .cursor_pointer()
             .tooltip(sidebar_tooltip("Downloads", None))
-            .when(open, |d| d.bg(nav_hover))
+            .when(open && self.dl_panel_zoom.is_open(), |d| d.bg(nav_hover))
             .hover(move |s| s.bg(nav_hover))
             .active(move |s| s.bg(nav_active))
+            .child(canvas(move |b, _, _| btn_bounds_cell.set(b), |_, _, _, _| {}).absolute().size_full())
             .on_click(cx.listener(|this, _, _, cx| {
                 crate::downloads::clear_pulse();
-                this.dl_panel ^= true;
+                if this.dl_panel && this.dl_panel_zoom.is_open() {
+                    this.dl_panel_zoom.start_close();
+                } else if !this.dl_panel {
+                    this.dl_panel = true;
+                    this.dl_panel_zoom = crate::ui::MenuZoom::open_now();
+                }
                 cx.notify();
             }));
         if active > 0 {
@@ -2864,7 +4334,7 @@ impl AppView {
                         .bottom(px(5.))
                         .h(px(3.))
                         .rounded_full()
-                        .bg(p.border)
+                        .bg(if p.dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.12) })
                         .child(div().h_full().rounded_full().bg(p.accent).w(relative(prog.clamp(0.04, 1.0)))),
                 );
         } else {
@@ -2941,8 +4411,17 @@ impl AppView {
         if !self.removing_dl.is_empty() {
             window.on_next_frame(|window, _| window.refresh());
         }
+        let (dlp_op, s, dlp_done) = self.dl_panel_zoom.sample(window);
+        if dlp_done {
+            self.dl_panel = false;
+            self.removing_dl.clear();
+            return None;
+        }
+        let is_anim = s < 0.999;
+        let sc = |v: f32| px(v * s);
+        let tc = |v: f32| px(v * crate::ui::zoom_text_scale(s));
         let p = pal(cx);
-        let radius = rems(0.375 * thumbnail_corner_scale());
+        let radius = rems(0.375 * thumbnail_corner_scale() * s);
         let mut jobs = cx.try_global::<downloads::Downloads>().map(|d| d.jobs.lock().clone()).unwrap_or_default();
         jobs.reverse();
         let small_btn_hover: Hsla = if p.dark { hsla(0., 0., 1., 0.18) } else { hsla(0., 0., 0., 0.14) };
@@ -2953,31 +4432,31 @@ impl AppView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size_7()
-                .rounded_full()
+                .size(sc(28.))
+                .rounded(sc(8.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(small_btn_hover))
+                .hover(move |st| st.bg(small_btn_hover))
                 .tooltip(sidebar_tooltip(tip, None))
-                .child(icon(ic).size_4().text_color(p.text2))
+                .child(icon(ic).size(sc(16.)).text_color(p.text2))
         };
         let mut list = div()
             .id("dlp-list")
             .flex()
             .flex_col()
-            .max_h(px(420.))
+            .max_h(sc(420.))
             .overflow_y_scroll()
             .track_scroll(&self.dlp_scroll)
-            .py_1();
+            .py(sc(4.));
         if jobs.is_empty() {
             list = list.child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_2()
-                    .py_8()
-                    .child(icon("download").size_8().text_color(p.text3))
-                    .child(div().text_sm().text_color(p.text2).child(t("No downloads yet"))),
+                    .gap(sc(8.))
+                    .py(sc(32.))
+                    .child(icon("download").size(sc(32.)).text_color(p.text3))
+                    .child(div().text_size(sc(14.)).whitespace_nowrap().text_color(p.text2).child(t("No downloads yet"))),
             );
         }
         for j in jobs.iter().take(50) {
@@ -3021,12 +4500,12 @@ impl AppView {
                 .id(SharedString::from(format!("dlp-{id}")))
                 .flex()
                 .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .mx_1()
-                .rounded_lg()
-                .hover(move |s| s.bg(p.hover))
+                .gap(sc(12.))
+                .px(sc(12.))
+                .py(sc(8.))
+                .mx(sc(4.))
+                .rounded(sc(8.))
+                .hover(move |st| st.bg(p.hover))
                 .when(open_path.is_some(), |d| d.cursor_pointer())
                 .when(in_progress, |d| {
                     d.on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
@@ -3050,8 +4529,8 @@ impl AppView {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(72.))
-                        .h(px(40.))
+                        .w(sc(72.))
+                        .h(sc(40.))
                         .rounded(radius)
                         .overflow_hidden()
                         .bg(p.chip)
@@ -3064,10 +4543,11 @@ impl AppView {
                         .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .gap(sc(2.))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(tc(14.))
+                                .whitespace_nowrap()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if file_missing { p.text2 } else { p.text })
                                 .when(file_missing, |d| d.line_through())
@@ -3078,27 +4558,27 @@ impl AppView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .text_xs()
+                                .gap(sc(8.))
+                                .text_size(tc(12.))
                                 .min_w_0()
-                                .child(div().text_color(color).truncate().child(line))
+                                .child(div().text_color(color).whitespace_nowrap().truncate().child(line))
                                 .when_some(speed_text, |d, sp| {
-                                    d.child(div().flex_none().text_color(p.text2).child(sp))
+                                    d.child(div().flex_none().whitespace_nowrap().text_color(p.text2).child(sp))
                                 }),
                         )
                         .when(in_progress, |d| {
                             let skel = running && j.progress <= 0.0 && j.speed.is_empty();
                             if skel {
                                 let bar = if p.dark { hsla(0., 0., 1., 0.14) } else { hsla(0., 0., 0., 0.10) };
-                                d.child(div().mt_1().h(px(4.)).w_full().rounded_full().bg(bar))
+                                d.child(div().mt(sc(4.)).h(sc(4.)).w_full().rounded_full().bg(bar))
                             } else {
                                 d.child(
                                     div()
-                                        .mt_1()
-                                        .h(px(3.))
+                                        .mt(sc(4.))
+                                        .h(sc(3.))
                                         .w_full()
                                         .rounded_full()
-                                        .bg(p.border)
+                                        .bg(if p.dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.12) })
                                         .child(div().h_full().rounded_full().bg(p.accent).w(relative(j.progress.clamp(0.0, 1.0)))),
                                 )
                             }
@@ -3163,14 +4643,15 @@ impl AppView {
         let footer_btn = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .px_3()
-                .py_1p5()
-                .rounded_full()
-                .text_sm()
+                .px(sc(12.))
+                .py(sc(6.))
+                .rounded(sc(8.))
+                .text_size(tc(14.))
+                .whitespace_nowrap()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.accent)
                 .cursor_pointer()
-                .hover(move |s| s.bg(p.hover))
+                .hover(move |st| st.bg(p.hover))
                 .child(t(label))
         };
         let has_finished = jobs.iter().any(|j| !matches!(j.status, JobStatus::Running | JobStatus::Queued | JobStatus::Paused));
@@ -3182,38 +4663,55 @@ impl AppView {
         } else {
             p.surface2.opacity(0.65)
         };
+        let vp = window.viewport_size();
+        const DLP_W: f32 = 400.0;
+        let dlp_est_h = 48.0 + if jobs.is_empty() { 112.0 } else { (jobs.len().min(50) as f32 * 58.0 + 8.0).min(420.0) } + 49.0;
+        let dlp_fx = (f32::from(vp.width) - 150.0 - DLP_W).max(8.0);
+        let dlp_fy = 52.0_f32;
+        let btn_b = self.dl_btn_bounds.get();
+        let (ox, oy) = if f32::from(btn_b.size.width) > 1.0 {
+            let c = btn_b.center();
+            (f32::from(c.x), f32::from(c.y))
+        } else {
+            (dlp_fx + DLP_W - 20.0, 26.0)
+        };
+        let (dlp_x, dlp_y) = crate::ui::zoom_rect_origin(dlp_fx, dlp_fy, DLP_W, dlp_est_h, ox, oy, s);
         Some(
             deferred(
                 div()
                     .absolute()
                     .inset_0()
-                    .child(
-                        div().id("dlp-scrim").absolute().inset_0().occlude().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.dl_panel = false;
-                                cx.notify();
-                            }),
-                        ),
-                    )
+                    .when(self.dl_panel_zoom.is_open(), |d| {
+                        d.child(
+                            div().id("dlp-scrim").absolute().inset_0().occlude().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.dl_panel_zoom.start_close();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .id("dlp")
-                            .occlude()
+                            .when(self.dl_panel_zoom.is_open(), |d| d.occlude())
                             .relative()
                             .overflow_hidden()
                             .absolute()
-                            .top(px(52.))
-                            .right(px(150.))
-                            .w(px(400.))
-                            .rounded_xl()
+                            .top(px(dlp_y))
+                            .left(px(dlp_x))
+                            .w(sc(DLP_W))
+                            .when(is_anim, |d| d.h(sc(dlp_est_h)))
+                            .opacity(dlp_op)
+                            .rounded(sc(12.))
                             .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(12.), dlp_bg)))
                             .when(!blur, |d| d.bg(p.surface2).border_1().border_color(p.border))
                             .shadow_2xl()
                             .child(
                                 div()
                                     .relative()
-                                    .rounded_xl()
+                                    .rounded(sc(12.))
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -3221,10 +4719,10 @@ impl AppView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .px_4()
-                                            .pt_3()
-                                            .pb_2()
-                                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Downloads")))
+                                            .px(sc(16.))
+                                            .pt(sc(12.))
+                                            .pb(sc(8.))
+                                            .child(div().text_size(tc(16.)).whitespace_nowrap().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Downloads")))
                                             .when(has_finished, |d| {
                                                 d.child(footer_btn("dlp-clear", "Clear list").on_click(cx.listener(|this, _, _, cx| {
                                                     if !crate::ui::animations_enabled() {
@@ -3249,12 +4747,12 @@ impl AppView {
                                             .flex()
                                             .items_center()
                                             .justify_start()
-                                            .px_2()
-                                            .py_2()
+                                            .px(sc(8.))
+                                            .py(sc(8.))
                                             .border_t_1()
                                             .border_color(p.border)
                                             .child(footer_btn("dlp-page", "Open downloads page").on_click(cx.listener(|this, _, window, cx| {
-                                                this.dl_panel = false;
+                                                this.dl_panel_zoom.start_close();
                                                 this.go(Route::Downloads, window, cx)
                                             }))),
                                     ),
@@ -3281,7 +4779,7 @@ impl AppView {
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "space" || !std::mem::take(&mut self.space_down) {
+        if shortcut_key(&ev.keystroke.key) != "space" || !std::mem::take(&mut self.space_down) {
             return;
         }
         player(cx).update(cx, |pl, cx| {
@@ -3332,8 +4830,8 @@ impl AppView {
                 _ => {}
             }
         }
-        if k == "escape" && self.dl_panel {
-            self.dl_panel = false;
+        if k == "escape" && self.dl_panel && self.dl_panel_zoom.is_open() {
+            self.dl_panel_zoom.start_close();
             cx.notify();
             return;
         }
@@ -3344,7 +4842,8 @@ impl AppView {
                 return;
             }
             if cx.global::<OpenMenu>().0.is_some() {
-                cx.set_global(OpenMenu(None));
+                close_menu_animated(cx);
+                cx.set_global(MenuTag(None));
                 cx.notify();
                 return;
             }
@@ -3597,98 +5096,129 @@ impl AppView {
         } else {
             p.chip
         };
-        let nav_hover = crate::ui::cards::card_hover_bg(p);
-        let nav_active: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+        let nav_hover: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
+        let nav_active: Hsla = if p.dark { hsla(0., 0., 0.56, 0.6) } else { hsla(0., 0., 0.78, 0.6) };
         let nav_btn = |id: &'static str, name: &'static str| {
-            icon_button(id, name, cx)
-                .hover(move |s| s.bg(nav_hover))
-                .active(move |s| s.bg(nav_active))
+            let grp = SharedString::from(format!("nav-g-{id}"));
+            div()
+                .id(id)
+                .group(grp.clone())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(34.))
+                .h(px(38.))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("nav-i-{id}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(30.))
+                        .rounded(px(9.))
+                        .group_hover(grp, move |s| s.bg(nav_hover))
+                        .active(move |s| s.bg(nav_active))
+                        .child(icon(name).size(px(18.)).text_color(p.text)),
+                )
         };
+        let _ = search_btn_bg;
         let bar = div()
             .id("topbar")
             .flex()
             .flex_none()
             .items_center()
             .h(px(56.))
-            .pl_4()
             .bg(if transparent { hsla(0., 0., 0., 0.) } else { p.bg })
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
-                    .gap_2()
-                    .when(!sidebar_visible, |d| {
-                        d.child(
-                            div()
-                                .id("menu")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(36.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .tooltip(sidebar_tooltip("Open sidebar", None))
-                                .child(crate::ui::logo(px(22. * scale), cx))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.menu_is_drawer(window) {
-                                        if this.drawer_open {
-                                            this.close_drawer(cx);
-                                        } else {
-                                            this.drawer_closing = false;
-                                            this.drawer_open = true;
-                                        }
-                                    } else {
-                                        this.sidebar_animate = true;
-                                        let ui = cx.global_mut::<UiState>();
-                                        ui.sidebar_open ^= true;
-                                        store::kv_set_async("sidebar_open", &ui.sidebar_open.to_string());
-                                    }
-                                    cx.refresh_windows();
-                                })),
-                        )
-                    })
                     .child(
-                        nav_btn("back", "arrow-left")
-                            .when(!can_back, |d| d.opacity(0.35))
-                            .tooltip(sidebar_tooltip("Back", Some("Alt+Left")))
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .pl_4()
+                            .gap_0p5()
+                            .when(!sidebar_visible, |d| {
+                                d.child(
+                                    div()
+                                        .id("menu")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(36.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .tooltip(sidebar_tooltip("Open sidebar", None))
+                                        .child(crate::ui::logo(px(22. * scale), cx))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.menu_is_drawer(window) {
+                                                if this.drawer_open {
+                                                    this.close_drawer(cx);
+                                                } else {
+                                                    this.drawer_closing = false;
+                                                    this.drawer_open = true;
+                                                }
+                                            } else {
+                                                this.sidebar_animate = true;
+                                                let ui = cx.global_mut::<UiState>();
+                                                ui.sidebar_open ^= true;
+                                                store::kv_set_async("sidebar_open", &ui.sidebar_open.to_string());
+                                            }
+                                            cx.refresh_windows();
+                                        })),
+                                )
+                            })
+                            .child(
+                                nav_btn("back", "arrow-left")
+                                    .when(!can_back, |d| d.opacity(0.35))
+                                    .tooltip(sidebar_tooltip("Back", None))
+                                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                            )
+                            .when(can_forward, |d| {
+                                d.child(
+                                    nav_btn("forward", "arrow-right")
+                                        .tooltip(sidebar_tooltip("Forward", None))
+                                        .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
+                                )
+                            })
+                            .when(roomy, |d| {
+                                d.child(
+                                    nav_btn("refresh", "rotate-cw")
+                                        .tooltip(sidebar_tooltip("Refresh", None))
+                                        .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                                )
+                            }),
                     )
-                    .when(can_forward, |d| {
-                        d.child(
-                            nav_btn("forward", "arrow-right")
-                                .tooltip(sidebar_tooltip("Forward", Some("Alt+Right")))
-                                .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
-                        )
-                    })
-                    .when(roomy, |d| {
-                        d.child(
-                            nav_btn("refresh", "rotate-cw")
-                                .tooltip(sidebar_tooltip("Refresh", Some("Ctrl+R")))
-                                .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
-                        )
-                    }),
+                    // Native caption hit testing must leave the controls clickable.
+                    .child(drag_gap("drag-l").flex_1().min_w(px(8.))),
             )
-            // Native caption hit testing must leave the controls clickable.
-            .child(drag_gap("drag-l").flex_1().min_w(px(8.)))
             .child(
                 div()
                     .relative()
                     .flex()
                     .items_center()
-                    // YouTube-width search box that gives way on narrow windows
+                    // Centered squircle search bar with clear and search buttons inside
                     .flex_shrink(1.)
                     .min_w(px(160.))
                     .w(px(640.))
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_1()
                             .h_10()
                             .items_center()
-                            .pl_4()
+                            .gap_1()
+                            .pl_1p5()
                             .pr_1()
-                            .rounded_l_full()
+                            .rounded(px(12.))
                             .bg(search_bg)
                             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(false)))
                             .when(!self.search.read(cx).value().is_empty(), |d| {
@@ -3699,12 +5229,12 @@ impl AppView {
                                         .flex_none()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(38.))
-                                        .rounded_full()
+                                        .size(px(32.))
+                                        .rounded(px(8.))
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(nav_hover))
                                         .active(move |s| s.bg(nav_active))
-                                        .child(icon("x").size(px(18.)).text_color(p.text2))
+                                        .child(icon("x").size(px(16.)).text_color(p.text2))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.search.update(cx, |s, cx| s.set_value("", window, cx));
                                             this.suggestions.clear();
@@ -3712,26 +5242,25 @@ impl AppView {
                                             cx.notify();
                                         })),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("search-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(64.))
-                            .h_10()
-                            .rounded_r_full()
-                            .bg(search_btn_bg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(nav_hover))
-                            .active(move |s| s.bg(nav_active))
-                            .child(icon("search").text_color(p.text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let q = this.search.read(cx).value().to_string();
-                                this.submit_search(q, window, cx);
-                            })),
+                            })
+                            .child(
+                                div()
+                                    .id("search-btn")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(32.))
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(nav_hover))
+                                    .active(move |s| s.bg(nav_active))
+                                    .child(icon("search").size(px(18.)).text_color(p.text))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let q = this.search.read(cx).value().to_string();
+                                        this.submit_search(q, window, cx);
+                                    })),
+                            ),
                     )
                     .when(!suggestions.is_empty(), |d| {
                         let sug_blur = store::settings_snapshot().sidebar_blur;
@@ -3752,16 +5281,16 @@ impl AppView {
                                     .absolute()
                                     .top(px(44.))
                                     .left_0()
-                                    .right(px(64.))
-                                    .rounded_xl()
+                                    .right_0()
+                                    .rounded(px(12.))
                                     .when(sug_blur, |d| d.child(crate::ui::backdrop_blur_layer(px(12.), sug_bg)))
                                     .when(!sug_blur, |d| d.bg(p.surface2))
                                     .shadow_lg()
                                     .child(
                                         div()
                                             .relative()
-                                            .rounded_xl()
-                                            .py_2()
+                                            .rounded(px(12.))
+                                            .py_1p5()
                                             .children(suggestions.into_iter().enumerate().map(|(i, s)| {
                                                 let is_hist = hist.contains(&s);
                                                 let s2 = s.clone();
@@ -3771,31 +5300,44 @@ impl AppView {
                                                     .flex()
                                                     .items_center()
                                                     .gap_3()
-                                                    .px_4()
-                                                    .py_1p5()
+                                                    .mx_1p5()
+                                                    .pl_2p5()
+                                                    .pr_1()
+                                                    .h(px(34.))
+                                                    .rounded(px(8.))
                                                     .cursor_pointer()
-                                                    .when(sel == Some(i), |d| d.bg(p.hover))
-                                                    .hover(move |st| st.bg(p.hover))
-                                                    .child(icon(if is_hist { "history" } else { "search" }).size_4().text_color(p.text2))
-                                                    .child(div().flex_1().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s))
+                                                    .when(sel == Some(i), |d| d.bg(nav_hover))
+                                                    .hover(move |st| st.bg(nav_hover))
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                                        this.submit_search(s2.clone(), window, cx);
+                                                    }))
+                                                    .child(icon(if is_hist { "history" } else { "search" }).size(px(16.)).flex_none().text_color(p.text2))
+                                                    .child(div().flex_1().min_w_0().truncate().whitespace_nowrap().text_sm().text_color(p.text).font_weight(FontWeight::MEDIUM).child(s))
                                                     .when(is_hist, |d| {
                                                         d.child(
                                                             div()
                                                                 .id(SharedString::from(format!("sugx-{i}")))
+                                                                .flex()
+                                                                .flex_none()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .h(px(26.))
+                                                                .px_2()
+                                                                .rounded(px(6.))
                                                                 .text_xs()
+                                                                .whitespace_nowrap()
                                                                 .text_color(p.accent)
-                                                                .child(t("Remove"))
+                                                                .hover(move |st| st.bg(nav_hover))
+                                                                .active(move |st| st.bg(nav_active))
                                                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     store::search_history_remove(&s3);
                                                                     let q = this.search.read(cx).value().to_string();
                                                                     this.update_suggestions(q, cx);
-                                                                })),
+                                                                }))
+                                                                .child(t("Remove")),
                                                         )
                                                     })
-                                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                                                        this.submit_search(s2.clone(), window, cx);
-                                                    }))
                                             })),
                                     ),
                             )
@@ -3803,16 +5345,23 @@ impl AppView {
                         )
                     }),
             )
-            .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
-                    .gap_1()
-                    .child(self.render_dl_button(window, cx))
-                    .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
+                    .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(self.render_dl_button(window, cx))
+                            .child(drag_gap("drag-c").w_3())
+                            .child(window_controls(maximized, cx)),
+                    ),
             );
         #[cfg(target_os = "linux")]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
@@ -4067,7 +5616,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .size(s_rem(36.))
-                    .rounded_full()
+                    .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |st| st.bg(row_hover))
@@ -4083,7 +5632,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .size(s_rem(36.))
-                    .rounded_full()
+                    .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |st| st.bg(row_hover))
@@ -4101,7 +5650,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .size(s_rem(36.))
-                    .rounded_full()
+                    .rounded(px(10.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(move |st| st.bg(row_hover))
@@ -4250,7 +5799,7 @@ impl AppView {
                 .text_size(s_rem(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
-                .child(t(title).to_string())
+                .child(div().line_height(relative(1.0)).pb(s_rem(1.)).child(t(title).to_string()))
         };
 
         let header = div()
@@ -4962,7 +6511,7 @@ impl AppView {
                         this.dialog = None;
                         cx.notify();
                     }))).child(
-                        pill("dlg-ok", None, "Create", cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
+                        pill("dlg-ok", None, "Create", cx).bg(p.accent).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             let v = this.dialog_input.read(cx).value().to_string();
                             if let Some(Dialog::TextPrompt { on_submit, .. }) = this.dialog.take() {
                                 let trimmed = v.trim().to_string();
@@ -5078,11 +6627,22 @@ impl AppView {
         let solid_bg: Hsla = if p.dark { rgb(0x323232).into() } else { p.surface2 };
         let blur_bg: Hsla = if p.dark { hsla(0., 0., 0.14, 0.72) } else { p.surface2.opacity(0.78) };
         let toasts = cx.try_global::<Toasts>().map(|t| t.items.clone()).unwrap_or_default();
+        let fs = cx.global::<UiState>().fullscreen;
+        let is_shorts = matches!(self.route, Route::Shorts(_));
+        let music_up = super::music::on(cx) && !is_shorts && !fs;
+        let tab_bar_up = self.tab_bar_visible() && !fs;
+        let toast_bottom = if tab_bar_up {
+            px((if music_up { 84.0 } else { 16.0 }) + 56.0)
+        } else if music_up {
+            px(84.0)
+        } else {
+            px(16.0)
+        };
         div()
             .absolute()
             .left_0()
             .right_0()
-            .bottom_4()
+            .bottom(toast_bottom)
             .flex()
             .flex_col()
             .items_center()
@@ -5429,7 +6989,7 @@ impl Render for AppView {
             }
             root = root.children(self.render_mini_player(cx)).children(self.render_mini_drag(cx));
             let dock_bottom = if super::music::on(cx) && !is_shorts { px(84.) } else { px(16.) };
-            root = root.children(self.render_tabs(dock_bottom, cx).map(|el| deferred(el).with_priority(3)));
+            root = root.children(self.render_tabs(dock_bottom, window, cx).map(|el| deferred(el).with_priority(3)));
             // deferred: drawn above the player, which `Shell` draws over this view
             root = root.children(self.render_drawer(window, cx).map(deferred));
         }
@@ -5627,11 +7187,25 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
 /// (WindowControlArea), so Snap Layouts on the maximize button work as usual.
 fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
     let p = pal(cx);
-    let btn = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {
-        let hover_bg: Hsla = if p.dark { hsla(0., 0., 0.48, 0.55) } else { hsla(0., 0., 0.85, 0.55) };
-        let active_bg: Hsla = if p.dark { hsla(0., 0., 0.56, 0.60) } else { hsla(0., 0., 0.78, 0.60) };
+    let btn = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool, tip: &'static str| {
+        let hover_bg: Hsla = if close {
+            rgb(0xc42b1c).into()
+        } else if p.dark {
+            hsla(0., 0., 0.48, 0.55)
+        } else {
+            hsla(0., 0., 0.85, 0.55)
+        };
+        let active_bg: Hsla = if close {
+            rgb(0xa82215).into()
+        } else if p.dark {
+            hsla(0., 0., 0.56, 0.60)
+        } else {
+            hsla(0., 0., 0.78, 0.60)
+        };
+        let grp = SharedString::from(format!("wc-g-{id}"));
         div()
             .id(id)
+            .group(grp.clone())
             .flex()
             .flex_none()
             .items_center()
@@ -5641,10 +7215,20 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .relative()
             .text_color(p.text)
             .window_control_area(area)
+            .tooltip(sidebar_tooltip(tip, None))
             .child(control_rect(area))
-            .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
-            .when(!close, move |d| d.hover(move |s| s.bg(hover_bg)).active(move |s| s.bg(active_bg)))
-            .child(icon(icon_name).size_4().text_color(p.text))
+            .child(
+                div()
+                    .id(SharedString::from(format!("wc-i-{id}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(34.))
+                    .rounded(px(10.))
+                    .group_hover(grp, move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .child(icon(icon_name).size_4().text_color(p.text)),
+            )
             // Handle the click ourselves too: Windows only routes it to the caption button
             // when its hit test caught up with the cursor, which isn't always the case.
             // Stopping propagation keeps Windows from acting on it a second time.
@@ -5675,9 +7259,9 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
         .flex()
         .h_full()
         .self_start()
-        .child(btn("win-min", "win-minus", WindowControlArea::Min, false))
-        .child(btn("win-max", if maximized { "win-copy" } else { "win-square" }, WindowControlArea::Max, false))
-        .child(btn("win-close", "win-x", WindowControlArea::Close, true))
+        .child(btn("win-min", "win-minus", WindowControlArea::Min, false, "Minimize"))
+        .child(btn("win-max", if maximized { "win-copy" } else { "win-square" }, WindowControlArea::Max, false, if maximized { "Restore" } else { "Maximize" }))
+        .child(btn("win-close", "win-x", WindowControlArea::Close, true, "Close"))
 }
 
 fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
@@ -5982,37 +7566,18 @@ pub(crate) fn menu_element(window: &Window, cx: &App) -> Option<AnyElement> {
     } else {
         p.surface2.opacity(0.68)
     };
+    let is_items = matches!(content, MenuContent::Items(_));
+    if let MenuContent::Items(view) = content {
+        return Some(deferred(view).with_priority(4).into_any_element());
+    }
+    if let MenuContent::Download(dm) = content {
+        return Some(deferred(dm).with_priority(4).into_any_element());
+    }
+    let _ = is_items;
     let is_view = matches!(content, MenuContent::View(_));
     let body = match content {
         MenuContent::View(view) => view.into_any_element(),
-        MenuContent::Player(_) => unreachable!(),
-        MenuContent::Items(items) => div()
-            .id("ctx-menu-items")
-            .py_2()
-            .max_h(max_h)
-            .overflow_y_scroll()
-            .children(items.into_iter().enumerate().map(|(i, it)| {
-                let act = it.action.clone();
-                div()
-                    .id(SharedString::from(format!("mi-{i}")))
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_4()
-                    .h_9()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(p.text)
-                    .hover(move |s| s.bg(if blur { if p.dark { hsla(0., 0., 1., 0.10) } else { hsla(0., 0., 0., 0.08) } } else { p.hover }))
-                    .child(icon(it.icon).size_5().text_color(p.text))
-                    .child(it.label.clone())
-                    .on_click(move |_, window, cx| {
-                        cx.set_global(OpenMenu(None));
-                        act(window, cx);
-                        cx.refresh_windows();
-                    })
-            }))
-            .into_any_element(),
+        MenuContent::Items(_) | MenuContent::Download(_) | MenuContent::Player(_) => unreachable!(),
     };
     let vp = window.viewport_size();
     let est_w = if is_view { px(296.) } else { px(248.) };
@@ -6060,21 +7625,23 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
     let rows = items.into_iter().enumerate().map(move |(i, it)| {
         let act = it.action.clone();
         div()
-            .when(it.divider, |d| d.child(div().mx_0().my_1().h(px(1.)).bg(hsla(0., 0., 1., 0.2))))
+            .when(it.divider, |d| d.child(div().mx_2p5().my_1p5().h(px(1.)).bg(hsla(0., 0., 1., 0.16))))
             .child(
                 div()
                     .id(SharedString::from(format!("pm-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(40.))
-                    .pr(px(15.))
+                    .gap_2p5()
+                    .mx_1p5()
+                    .px_2p5()
+                    .h_8()
+                    .rounded_lg()
                     .cursor_pointer()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_sm()
                     .text_color(text)
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                    .child(div().w(px(44.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20.)).text_color(text)))
-                    .child(div().flex_1().pr_4().child(it.label.clone()))
+                    .child(div().w_4().flex_none().flex().justify_center().child(icon(it.icon).size_4().text_color(text)))
+                    .child(div().flex_1().min_w_0().truncate().pr_2().child(it.label.clone()))
                     .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
                     .on_click(move |_, window, cx| {
                         cx.set_global(OpenMenu(None));
@@ -6088,10 +7655,10 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
             div()
                 .id("ctx-menu")
                 .occlude()
-                .w(px(270.))
+                .w(px(248.))
                 .max_h(max_h)
                 .overflow_y_scroll()
-                .py_2()
+                .py_1p5()
                 .rounded(px(12.))
                 // youtube.com blurs what's behind its 60% black; without a blur, a darker fill keeps it readable
                 .bg(hsla(0., 0., 0.08, 0.9))

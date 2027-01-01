@@ -168,19 +168,67 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
+            let accent = p.accent;
+            let track_color = hsla(0., 0., 0.6, 0.6);
             d.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(4.))
-                    .rounded_b(radius)
-                    .overflow_hidden()
-                    .bg(hsla(0., 0., 0.6, 0.6))
-                    .child(div().h_full().w(relative(pr)).bg(p.accent)),
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pr = pr.clamp(0.0, 1.0);
+                        paint_rounded_bottom_segment(bounds, radius, 1.0, track_color, window);
+                        paint_rounded_bottom_segment(bounds, radius, pr, accent, window);
+                    },
+                )
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(4.)),
             )
         })
+}
+
+fn paint_rounded_bottom_segment(bounds: Bounds<Pixels>, radius: Pixels, frac: f32, color: Hsla, window: &mut Window) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 || frac <= 0.0 {
+        return;
+    }
+    let fill_x = (w * frac.clamp(0.0, 1.0)).min(w);
+    let r = f32::from(radius).max(0.0).min(w * 0.5);
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let inset = |y_from_bottom: f32| -> f32 {
+        if r > 0.0 && y_from_bottom < r {
+            r - (r * r - (r - y_from_bottom).powi(2)).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    };
+    const STEPS: usize = 8;
+    let mut pb = PathBuilder::fill();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let y_local = t * h;
+        let x_left = inset(h - y_local).min(fill_x);
+        let pt = point(px(ox + x_left), px(oy + y_local));
+        if i == 0 {
+            pb.move_to(pt);
+        } else {
+            pb.line_to(pt);
+        }
+    }
+    for i in (0..=STEPS).rev() {
+        let t = i as f32 / STEPS as f32;
+        let y_local = t * h;
+        let x_right = fill_x.min(w - inset(h - y_local));
+        let x_left = inset(h - y_local).min(fill_x);
+        pb.line_to(point(px(ox + x_right.max(x_left)), px(oy + y_local)));
+    }
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
 }
 
 pub fn download_menu_items(video: &VideoItem, anchor: Point<Pixels>) -> Vec<MenuItem> {
@@ -208,15 +256,8 @@ pub fn video_menu_items(v: &VideoItem) -> Vec<MenuItem> {
 }
 
 fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuItem> {
-    // youtube.com's items in its order, then the app's own
     let mut items = Vec::new();
-    let mut extras = Vec::new();
-    {
-        let route = if v.is_short { Route::Shorts(Some(v.id.clone())) } else { watch_route(v) };
-        extras.push(MenuItem::new("app-window", t("Open in new tab"), move |window, cx| {
-            crate::ui::app::open_in_new_tab(route.clone(), false, window, cx)
-        }));
-    }
+    // Group 1 — Queue & Save
     let v1 = v.clone();
     items.push(MenuItem::new("list-plus", t("Add to queue"), move |_, cx| {
         crate::player::controller::enqueue(v1.clone(), cx);
@@ -224,61 +265,92 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }));
     let v2 = v.clone();
     if save_to_watch_later {
-        items.push(MenuItem::new("clock", t("Save to Watch later"), move |_, cx| {
+        let wl_saved = store::playlists()
+            .into_iter()
+            .find(|p| p.protected && p.name == "Watch later")
+            .is_some_and(|wl| store::playlist_contains(wl.id, &v.id));
+        let wl_icon = if wl_saved { "clock-fill" } else { "clock" };
+        let wl_label = t(if wl_saved { "Saved to Watch later" } else { "Save to Watch later" });
+        items.push(MenuItem::new(wl_icon, wl_label, move |_, cx| {
             if crate::incognito::active() {
                 toast(cx, t("Turn off Incognito to save videos to playlists"));
                 return;
             }
             let local = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later");
+            let remove = wl_saved;
             if let Some(wl) = &local {
-                store::playlist_add(wl.id, &v2);
+                if remove {
+                    store::playlist_remove(wl.id, &v2.id);
+                } else {
+                    store::playlist_add(wl.id, &v2);
+                }
             }
             if let Some(session) = crate::api::auth::session_identity() {
                 let id = v2.id.clone();
                 let saved_locally = local.is_some();
                 cx.spawn(async move |cx| {
-                    let result = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, true)).await;
+                    let result = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, !remove)).await;
                     let _ = cx.update(|cx| match result {
-                        Ok(()) => toast(cx, t("Saved to Watch later")),
-                        Err(_) if saved_locally => toast(cx, t("Saved locally. Couldn't save to YouTube Watch later")),
+                        Ok(()) => toast(cx, t(if remove { "Removed from Watch later" } else { "Saved to Watch later" })),
+                        Err(_) if saved_locally => toast(cx, t(if remove { "Removed locally. Couldn't remove from YouTube Watch later" } else { "Saved locally. Couldn't save to YouTube Watch later" })),
                         Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
                     });
                 }).detach();
             } else if local.is_some() {
-                toast(cx, t("Saved to Watch later"));
+                toast(cx, t(if remove { "Removed from Watch later" } else { "Saved to Watch later" }));
             }
         }));
     }
     let v3 = v.clone();
-    items.push(MenuItem::new("bookmark", t("Save to playlist…"), move |window, cx| {
-        crate::ui::app::open_save_dialog(v3.clone(), window, cx);
-    }));
+    let v3_sub = v.clone();
+    items.push(
+        MenuItem::new("bookmark", t("Save to playlist"), move |window, cx| {
+            crate::ui::app::open_save_dialog(v3.clone(), window, cx);
+        })
+        .submenu(crate::ui::app::MenuSubmenu::Playlists(v3_sub)),
+    );
     let v4 = v.clone();
-    items.push(MenuItem::new("download", t("Download"), move |_, cx| {
-        crate::downloads::start(v4.clone(), None, cx);
-    }));
+    let v4_sub = v.clone();
+    items.push(
+        MenuItem::new("download", t("Download"), move |_, cx| {
+            crate::downloads::start(v4.clone(), None, cx);
+        })
+        .submenu(crate::ui::app::MenuSubmenu::Download(v4_sub)),
+    );
+    // Group 2 — Open
+    let route = if v.is_short { Route::Shorts(Some(v.id.clone())) } else { watch_route(v) };
+    items.push(
+        MenuItem::new("app-window", t("Open in new tab"), move |window, cx| {
+            crate::ui::app::open_in_new_tab(route.clone(), false, window, cx)
+        })
+        .divider(),
+    );
     let v5 = v.clone();
-    extras.push(MenuItem::new("external-link", t("Open in external player"), move |_, cx| {
+    items.push(MenuItem::new("external-link", t("Open in external player"), move |_, cx| {
         crate::downloads::open_external(&v5.id, cx);
     }));
     let id2 = v.id.clone();
-    extras.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
+    items.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
         let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
     }));
+    // Group 3 — Negative action (isolated at bottom in light red)
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
-        items.push(MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
-            let (cid, name) = (cid.clone(), name.clone());
-            store::update_settings(|s| {
-                if !s.blocked_channels.iter().any(|(i, _)| *i == cid) {
-                    s.blocked_channels.push((cid, name));
-                }
-            });
-            toast(cx, t("Channel blocked. Manage in Settings → Content filters"));
-            cx.refresh_windows();
-        }));
+        items.push(
+            MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
+                let (cid, name) = (cid.clone(), name.clone());
+                store::update_settings(|s| {
+                    if !s.blocked_channels.iter().any(|(i, _)| *i == cid) {
+                        s.blocked_channels.push((cid, name));
+                    }
+                });
+                toast(cx, t("Channel blocked. Manage in Settings → Content filters"));
+                cx.refresh_windows();
+            })
+            .divider()
+            .danger(),
+        );
     }
-    items.extend(extras);
     items
 }
 
@@ -351,7 +423,7 @@ fn hover_backdrop(cx: &App) -> impl IntoElement {
 
 /// The three-dots button, shown while the pointer is over its card; `extra` items go
 /// into the menu after "Save to playlist…".
-fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+fn more_button_sized(id: SharedString, v: &VideoItem, extra: MenuExtra, sz: Pixels, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
     let v = v.clone();
     let menu_id = id.clone();
@@ -363,8 +435,8 @@ fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App)
         .flex_none()
         .items_center()
         .justify_center()
-        .size_8()
-        .rounded_full()
+        .size(sz)
+        .rounded(px(7.))
         .cursor_pointer()
         .invisible()
         .group_hover("card", |s| s.visible())
@@ -376,6 +448,10 @@ fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App)
             cx.stop_propagation();
             crate::ui::app::open_menu_tagged(menu_id.clone(), ev.position(), menu_with(&v, &extra), window, cx);
         })
+}
+
+fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+    more_button_sized(id, v, extra, px(32.), cx)
 }
 
 fn watch_route(v: &VideoItem) -> Route {
@@ -480,6 +556,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                 })
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -498,7 +575,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                 div()
                                     .id(SharedString::from(format!("vn-{}", v.id)))
                                     .text_sm()
-                                    .line_height(relative(1.2))
+                                    .line_height(relative(1.4))
                                     .text_color(p.text2)
                                     .hover(move |s| s.text_color(p.text))
                                     .truncate()
@@ -514,10 +591,24 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("vcn-{}", v.id)), v.channel_name.clone())),
                             )
                         })
-                        .child(div().text_sm().line_height(relative(1.2)).text_color(p.text2).truncate().child(meta))
-                        .children(members_only_label(v, p)),
-                )
-                .child(more_button(SharedString::from(format!("vm-{}", v.id)), v, cx)),
+                        .child(
+                            div()
+                                .pr_8()
+                                .pb(px(1.))
+                                .text_sm()
+                                .line_height(relative(1.4))
+                                .text_color(p.text2)
+                                .truncate()
+                                .child(meta),
+                        )
+                        .children(members_only_label(v, p))
+                        .child(
+                            more_button_sized(SharedString::from(format!("vm-{}", v.id)), v, MenuExtra::default(), px(28.), cx)
+                                .absolute()
+                                .right_0()
+                                .bottom(px(-2.)),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -680,6 +771,7 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
     let route = watch_route(v);
     div()
         .id(SharedString::from(format!("cr-{}", v.id)))
+        .relative()
         .on_hover(prefetch_hover(&v.id))
         .flex()
         .gap_2()
@@ -728,7 +820,7 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                     div()
                         .id(SharedString::from(format!("crc-{}", v.id)))
                         .text_xs()
-                        .line_height(relative(1.2))
+                        .line_height(relative(1.4))
                         .text_color(sub_color)
                         .truncate()
                         .when(cid.is_some(), |d| d.cursor_pointer().hover(move |s| s.text_color(p.text)))
@@ -758,12 +850,19 @@ pub fn compact_row_with_hover(v: &VideoItem, thumb_size: Size<Pixels>, active: b
                         None,
                         true,
                     )
+                    .pr_7()
+                    .pb(px(1.))
                     .text_xs()
-                    .line_height(relative(1.2)),
+                    .line_height(relative(1.4)),
                 )
                 .children(members_only_label(v, p)),
         )
-        .child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx))
+        .child(
+            more_button_sized(SharedString::from(format!("crm-{}", v.id)), v, extra, px(24.), cx)
+                .absolute()
+                .right(px(4.))
+                .bottom(px(4.)),
+        )
         .into_any_element()
 }
 

@@ -339,7 +339,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
         .items_center()
         .justify_center()
         .size_10()
-        .rounded_full()
+        .rounded(px(10.))
         .cursor_pointer()
         .text_color(p.text)
         .hover(move |s| s.bg(hover_bg))
@@ -361,7 +361,7 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .gap_2()
         .h_9()
         .px_4()
-        .rounded_full()
+        .rounded(px(10.))
         .bg(p.chip)
         .cursor_pointer()
         .text_sm()
@@ -371,6 +371,237 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .active(move |s| s.bg(p.pressed()))
         .when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(p.text)))
         .when(!label.is_empty(), |d| d.child(label))
+}
+
+pub const MENU_ZOOM_MIN: f32 = 0.56;
+pub const MENU_OPEN_SECS: f32 = 0.16;
+pub const MENU_CLOSE_SECS: f32 = 0.16;
+
+/// Tracks a proportional zoom-from-button open and exact reverse close animation.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuZoom {
+    opened_at: std::time::Instant,
+    /// `(started_closing_at, progress_at_moment_close_started)`
+    closing: Option<(std::time::Instant, f32)>,
+}
+
+impl MenuZoom {
+    pub fn open_now() -> Self {
+        Self {
+            opened_at: std::time::Instant::now(),
+            closing: None,
+        }
+    }
+
+    pub fn closed() -> Self {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        Self {
+            opened_at: past,
+            closing: Some((past, 0.0)),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.closing.is_none()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    pub fn current_open_p(&self) -> f32 {
+        if !animations_enabled() {
+            return if self.closing.is_some() { 0.0 } else { 1.0 };
+        }
+        if let Some((cat, from_p)) = self.closing {
+            let dur = (MENU_CLOSE_SECS * from_p.max(0.2)).max(0.04);
+            let raw = (cat.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+            from_p * (1.0 - raw * raw * raw)
+        } else {
+            let raw = (self.opened_at.elapsed().as_secs_f32() / MENU_OPEN_SECS).clamp(0.0, 1.0);
+            1.0 - (1.0 - raw).powi(3)
+        }
+    }
+
+    /// Starts reverse-zooming out from the current progress. No-op if already closing.
+    pub fn start_close(&mut self) {
+        if self.closing.is_none() {
+            let from_p = self.current_open_p().clamp(0.0, 1.0);
+            self.closing = Some((std::time::Instant::now(), from_p));
+        }
+    }
+
+    /// Smoothly reverses back open from the current progress if currently closing.
+    pub fn resume_open(&mut self) {
+        if self.closing.is_some() {
+            let cur_p = self.current_open_p().clamp(0.0, 0.999);
+            let raw = 1.0 - (1.0 - cur_p).cbrt();
+            let back = std::time::Duration::from_secs_f32(raw * MENU_OPEN_SECS);
+            self.opened_at = std::time::Instant::now() - back;
+            self.closing = None;
+        }
+    }
+
+    /// Returns `(opacity_0_to_1, scale_MENU_ZOOM_MIN_to_1, finished_closing)` and schedules next frame while animating.
+    pub fn sample(&self, window: &mut Window) -> (f32, f32, bool) {
+        if !animations_enabled() {
+            return if self.closing.is_some() {
+                (0.0, MENU_ZOOM_MIN, true)
+            } else {
+                (1.0, 1.0, false)
+            };
+        }
+        if let Some((cat, from_p)) = self.closing {
+            let dur = (MENU_CLOSE_SECS * from_p.max(0.2)).max(0.04);
+            let raw = (cat.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+            if raw < 1.0 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+            let p = from_p * (1.0 - raw * raw * raw);
+            let s = MENU_ZOOM_MIN + (1.0 - MENU_ZOOM_MIN) * p;
+            (p, s, raw >= 1.0)
+        } else {
+            let raw = (self.opened_at.elapsed().as_secs_f32() / MENU_OPEN_SECS).clamp(0.0, 1.0);
+            if raw < 1.0 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+            let p = 1.0 - (1.0 - raw).powi(3);
+            let s = MENU_ZOOM_MIN + (1.0 - MENU_ZOOM_MIN) * p;
+            (p, s, false)
+        }
+    }
+}
+
+/// Picks the final top-left `(fx, fy)` for a menu of size `(fw, fh)` triggered
+/// from button center `pos`, flipping left/right and up/down based on window space.
+pub fn place_menu(pos: Point<Pixels>, fw: f32, fh: f32, vp: Size<Pixels>) -> (f32, f32) {
+    let ax = f32::from(pos.x);
+    let ay = f32::from(pos.y);
+    let vw = f32::from(vp.width);
+    let vh = f32::from(vp.height);
+    let margin = 8.0;
+    let gap = 8.0;
+    let fx = if ax + gap + fw + margin <= vw {
+        ax + gap
+    } else if ax - gap - fw >= margin {
+        ax - gap - fw
+    } else {
+        (vw - fw - margin).max(margin)
+    };
+    let fy = if ay + gap + fh + margin <= vh {
+        ay + gap
+    } else if ay - gap - fh >= margin {
+        ay - gap - fh
+    } else {
+        (vh - fh - margin).max(margin)
+    };
+    (fx, fy)
+}
+
+/// Given a menu's final resting rect `(fx, fy, fw, fh)` and trigger button center
+/// `(ox, oy)`, returns the scaled top-left `(x, y)` at scale `s` so it zooms
+/// directly out from (and back into) the middle of the button.
+pub fn zoom_rect_origin(fx: f32, fy: f32, fw: f32, fh: f32, ox: f32, oy: f32, s: f32) -> (f32, f32) {
+    let clamped_ox = ox.clamp(fx - 24.0, fx + fw + 24.0);
+    let clamped_oy = oy.clamp(fy - 24.0, fy + fh + 24.0);
+    (
+        clamped_ox + (fx - clamped_ox) * s,
+        clamped_oy + (fy - clamped_oy) * s,
+    )
+}
+
+/// Quantizes text scale during menu zoom to fine steps so the glyph atlas stays
+/// fast while keeping text zooming smoothly right up to `1.0`.
+pub fn zoom_text_scale(s: f32) -> f32 {
+    if s >= 0.99 {
+        1.0
+    } else {
+        ((s * 16.0).round() / 16.0).clamp(0.5, 1.0)
+    }
+}
+
+/// Subtle motion-blur ghost intensity while zooming (`0.0` at rest, peaks mid-transition).
+pub fn zoom_motion_blur_alpha(s: f32) -> f32 {
+    let p = ((s - MENU_ZOOM_MIN) / (1.0 - MENU_ZOOM_MIN)).clamp(0.0, 1.0);
+    (p * std::f32::consts::PI).sin() * 0.20
+}
+
+/// Tracks toggle switch thumb transitions so switches slide smoothly with EaseOutQuad
+/// when toggled, without sliding on initial page render.
+pub fn switch_dot_left(id: &str, on: bool, off_x: f32, on_x: f32, window: &mut Window) -> Pixels {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    const SWITCH_SECS: f32 = 0.18;
+    static STATES: LazyLock<Mutex<HashMap<String, (bool, Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut map = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let started = match map.get_mut(id) {
+        Some((prev, at)) => {
+            if *prev != on {
+                *prev = on;
+                *at = Instant::now();
+            }
+            *at
+        }
+        None => {
+            let past = Instant::now() - Duration::from_secs(5);
+            map.insert(id.to_owned(), (on, past));
+            past
+        }
+    };
+    drop(map);
+
+    let to = if on { on_x } else { off_x };
+    if !animations_enabled() {
+        return px(to);
+    }
+    let raw = (started.elapsed().as_secs_f32() / SWITCH_SECS).clamp(0.0, 1.0);
+    if raw >= 1.0 {
+        return px(to);
+    }
+    window.on_next_frame(|w, _| w.refresh());
+    let from = if on { off_x } else { on_x };
+    let u = 1.0 - (1.0 - raw) * (1.0 - raw); // EaseOutQuad
+    px(from + (to - from) * u)
+}
+
+pub fn icon_swap(outline: &str, filled_name: &str, is_filled: bool, progress: f32, size: Pixels, color: Hsla) -> Div {
+    let u = if is_filled { progress.clamp(0.0, 1.0) } else { 1.0 - progress.clamp(0.0, 1.0) };
+    let out_op = 1.0 - u;
+    let fill_op = u;
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .when(out_op > 0.01, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(out_op)
+                    .child(icon(outline).size(size).text_color(color)),
+            )
+        })
+        .when(fill_op > 0.01, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(fill_op)
+                    .child(icon(filled_name).size(size).text_color(color)),
+            )
+        })
 }
 
 pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, cx: &App) -> Stateful<Div> {
@@ -604,17 +835,17 @@ pub fn skeleton_watch_info(cx: &App) -> AnyElement {
                                 .child(div().w(px(140.)).h(px(14.)).rounded_sm().bg(sk))
                                 .child(div().w(px(90.)).h(px(11.)).rounded_sm().bg(sk2)),
                         )
-                        .child(div().w(px(96.)).h(px(36.)).rounded_full().bg(sk)),
+                        .child(div().w(px(96.)).h(px(36.)).rounded(px(10.)).bg(sk)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().w(px(120.)).h(px(36.)).rounded_full().bg(sk))
-                        .child(div().size(px(36.)).rounded_full().bg(sk))
-                        .child(div().size(px(36.)).rounded_full().bg(sk))
-                        .child(div().size(px(36.)).rounded_full().bg(sk)),
+                        .child(div().w(px(120.)).h(px(36.)).rounded(px(10.)).bg(sk))
+                        .child(div().size(px(36.)).rounded(px(10.)).bg(sk))
+                        .child(div().size(px(36.)).rounded(px(10.)).bg(sk))
+                        .child(div().size(px(36.)).rounded(px(10.)).bg(sk)),
                 ),
         )
         .child(div().w_full().h(px(88.)).rounded_xl().bg(sk2))

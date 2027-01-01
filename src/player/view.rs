@@ -169,7 +169,7 @@ mod render_scale_tests {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Menu {
     Main,
     Quality,
@@ -184,7 +184,7 @@ enum Menu {
 }
 
 /// One caption look setting, picked from Subtitles/CC > Options (saved with the settings).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CapField {
     Font,
     Color,
@@ -210,7 +210,18 @@ pub struct PlayerView {
     menu: Option<Menu>,
     /// the whole player, measured each frame (captions sit above the controls)
     root_bounds: Rc<Cell<Bounds<Pixels>>>,
+    settings_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
+    menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     menu_closed_at: std::time::Instant,
+    menu_zoom: crate::ui::MenuZoom,
+    closing_menu: Option<Menu>,
+    /// `(outgoing_menu, forward, started_at)` during simultaneous submenu cross-slide.
+    menu_slide: Option<(Menu, bool, Instant)>,
+    menu_size_from: (f32, f32),
+    menu_last_size: (f32, f32),
+    cc_swap: (bool, std::time::Instant),
+    settings_swap: (bool, std::time::Instant),
+    theater_swap: (bool, std::time::Instant),
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     vol_bounds: Rc<Cell<Bounds<Pixels>>>,
     hover_frac: Option<f32>,
@@ -232,6 +243,7 @@ pub struct PlayerView {
     /// left button held on the video; after a moment it plays at 2x
     press: Option<Instant>,
     press_boosted: bool,
+    last_boost_ended_at: Option<Instant>,
     /// picture-in-picture: where a left press on the video started; moving
     /// from there drags the whole window, like a browser's PiP
     pip_press: Option<Point<Pixels>>,
@@ -254,6 +266,140 @@ pub struct PlayerView {
     _sub: Subscription,
 }
 
+/// Formats raw YouTube audio track names/codes into human-readable localized labels
+/// and normalizes `dubbed-auto` suffixes (including RTL order) to `(auto-dubbed)`.
+pub(crate) fn format_audio_track_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return translate("Default").to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_auto_dub = lower.contains("dubbed-auto") || lower.contains("auto-dubbed");
+    let is_original = lower.contains("original") && !is_auto_dub;
+
+    // Strip dubbed-auto / original markers from either end (handles RTL like "dubbed-auto - עברית").
+    let mut base = trimmed
+        .replace(" - dubbed-auto", "")
+        .replace("dubbed-auto - ", "")
+        .replace(" - auto-dubbed", "")
+        .replace("auto-dubbed - ", "")
+        .replace("(dubbed-auto)", "")
+        .replace("(auto-dubbed)", "")
+        .replace("dubbed-auto", "")
+        .replace("auto-dubbed", "");
+    base = base
+        .replace(" - original", "")
+        .replace("original - ", "")
+        .replace("(original)", "")
+        .trim()
+        .trim_matches(|c: char| c == '-' || c == '·' || c.is_whitespace())
+        .to_string();
+
+    let resolved = lookup_audio_language_name(&base);
+    let label = if let Some(name) = resolved {
+        translate(name).to_string()
+    } else if !base.is_empty() {
+        base
+    } else {
+        trimmed.to_string()
+    };
+
+    if is_auto_dub {
+        format!("{label} ({})", translate("auto-dubbed"))
+    } else if is_original {
+        format!("{label} ({})", translate("original"))
+    } else {
+        label
+    }
+}
+
+fn lookup_audio_language_name(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // 1. Exact/case-insensitive match on BCP-47 codes in crate::locale::LANGUAGES.
+    if let Some((_, name)) = crate::locale::LANGUAGES
+        .iter()
+        .find(|(code, _)| code.eq_ignore_ascii_case(s))
+    {
+        return Some(name);
+    }
+    // 2. Common YouTube audio track codes & native-script display names.
+    let lower = s.to_lowercase();
+    let alias = match lower.as_str() {
+        "en-us" | "english (united states)" | "american english" => Some("English (US)"),
+        "en-gb" | "en-uk" | "english (united kingdom)" | "british english" => Some("English (UK)"),
+        "en" | "english" => Some("English (US)"),
+        "es-us" | "spanish (united states)" => Some("Spanish (US)"),
+        "es-mx" => Some("Spanish (Latin America)"),
+        "es-es" | "español" | "español (españa)" => Some("Spanish (Spain)"),
+        "es-419" | "español (latinoamérica)" | "español (estados unidos)" => Some("Spanish (Latin America)"),
+        "pt-br" | "português (brasil)" | "português" => Some("Portuguese (Brazil)"),
+        "pt-pt" | "português (portugal)" => Some("Portuguese (Portugal)"),
+        "he" | "iw" | "עברית" => Some("Hebrew"),
+        "id" | "indonesia" | "bahasa indonesia" => Some("Indonesian"),
+        "it" | "italiano" => Some("Italian"),
+        "nl" | "nederlands" | "nederlands (nederland)" => Some("Dutch"),
+        "pl" | "polski" => Some("Polish"),
+        "ru" | "русский" => Some("Russian"),
+        "uk" | "українська" => Some("Ukrainian"),
+        "de" | "deutsch" | "deutsch (deutschland)" => Some("German"),
+        "fr" | "français" | "français (france)" => Some("French"),
+        "fr-ca" | "français (canada)" => Some("French (Canada)"),
+        "vi" | "tiếng việt" => Some("Vietnamese"),
+        "th" | "ไทย" | "ภาษาไทย" => Some("Thai"),
+        "ja" | "日本語" => Some("Japanese"),
+        "ko" | "한국어" => Some("Korean"),
+        "zh" | "zh-cn" | "zh-hans" | "中文" | "中文（简体）" | "中文(简体)" | "简体中文" => Some("Chinese (Simplified)"),
+        "zh-tw" | "zh-hant" | "中文（繁體）" | "中文(繁體)" | "繁體中文" => Some("Chinese (Traditional)"),
+        "zh-hk" | "中文（香港）" | "中文(香港)" => Some("Chinese (Hong Kong)"),
+        "ar" | "العربية" => Some("Arabic"),
+        "hi" | "हिन्दी" => Some("Hindi"),
+        "bn" | "বাংলা" => Some("Bengali"),
+        "pa" | "ਪੰਜਾਬੀ" => Some("Punjabi"),
+        "ta" | "தமிழ்" => Some("Tamil"),
+        "te" | "తెలుగు" => Some("Telugu"),
+        "mr" | "मराठी" => Some("Marathi"),
+        "gu" | "ગુજરાતી" => Some("Gujarati"),
+        "kn" | "ಕನ್ನಡ" => Some("Kannada"),
+        "ml" | "മലയാളം" => Some("Malayalam"),
+        "ur" | "اردو" => Some("Urdu"),
+        "fa" | "فارسی" => Some("Persian"),
+        "tr" | "türkçe" => Some("Turkish"),
+        "cs" | "čeština" => Some("Czech"),
+        "hu" | "magyar" => Some("Hungarian"),
+        "ro" | "română" => Some("Romanian"),
+        "sv" | "svenska" => Some("Swedish"),
+        "da" | "dansk" => Some("Danish"),
+        "no" | "nb" | "norsk" => Some("Norwegian"),
+        "fi" | "suomi" => Some("Finnish"),
+        "el" | "ελληνικά" => Some("Greek"),
+        "bg" | "български" => Some("Bulgarian"),
+        "ca" | "català" => Some("Catalan"),
+        "hr" | "hrvatski" => Some("Croatian"),
+        "sk" | "slovenčina" => Some("Slovak"),
+        "sl" | "slovenščina" => Some("Slovenian"),
+        "sr" | "srpski" | "српски" => Some("Serbian"),
+        "ms" | "melayu" | "bahasa melayu" => Some("Malay"),
+        "fil" | "tl" | "filipino" => Some("Filipino"),
+        _ => None,
+    };
+    if alias.is_some() {
+        return alias;
+    }
+    // 3. Base language code fallback (e.g. "fr-BE" -> "fr" -> "French").
+    if let Some((base, _)) = s.split_once(['-', '_']) {
+        if let Some((_, name)) = crate::locale::LANGUAGES
+            .iter()
+            .find(|(code, _)| code.eq_ignore_ascii_case(base))
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
 impl PlayerView {
     pub fn new(player: Entity<Player>, mini: bool, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&player, |_, _, cx| cx.notify());
@@ -268,7 +414,17 @@ impl PlayerView {
             hovering: false,
             menu: None,
             root_bounds: Rc::new(Cell::new(Bounds::default())),
+            settings_btn_bounds: Rc::new(Cell::new(Bounds::default())),
+            menu_bounds: Rc::new(Cell::new(Bounds::default())),
             menu_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            menu_zoom: crate::ui::MenuZoom::closed(),
+            closing_menu: None,
+            menu_slide: None,
+            menu_size_from: (260.0, 240.0),
+            menu_last_size: (260.0, 240.0),
+            cc_swap: (false, std::time::Instant::now() - std::time::Duration::from_secs(5)),
+            settings_swap: (false, std::time::Instant::now() - std::time::Duration::from_secs(5)),
+            theater_swap: (false, std::time::Instant::now() - std::time::Duration::from_secs(5)),
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             vol_bounds: Rc::new(Cell::new(Bounds::default())),
             hover_frac: None,
@@ -286,6 +442,7 @@ impl PlayerView {
             last_click: None,
             press: None,
             press_boosted: false,
+            last_boost_ended_at: None,
             pip_press: None,
             pip_moved: false,
             pip_move_echo: false,
@@ -390,12 +547,86 @@ impl PlayerView {
     }
 
     pub fn close_menu(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.menu.take().is_none() {
+        if self.menu.is_none() || self.menu_zoom.is_closing() {
             return false;
         }
+        self.closing_menu = self.menu;
+        self.menu = None;
+        self.menu_slide = None;
+        self.menu_zoom.start_close();
         self.menu_closed_at = std::time::Instant::now();
         cx.notify();
         true
+    }
+
+    fn navigate_menu(&mut self, next: Menu, forward: bool, cx: &mut Context<Self>) {
+        if self.menu == Some(next) {
+            return;
+        }
+        if crate::ui::animations_enabled() {
+            self.menu_slide = self.menu.map(|prev| (prev, forward, Instant::now()));
+            self.menu_size_from = self.menu_last_size;
+        } else {
+            self.menu_slide = None;
+        }
+        self.menu = Some(next);
+        self.menu_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn menu_target_size(&self, menu: Menu, root_size: Size<Pixels>, cx: &App) -> (f32, f32) {
+        let bottom_off = if self.pip { 52.0_f32 } else { 64.0_f32 };
+        let top_margin = if self.pip { 36.0_f32 } else { 12.0_f32 };
+        let max_hf = if root_size.height > px(0.) {
+            (f32::from(root_size.height) - bottom_off - top_margin).clamp(64.0, 380.0)
+        } else {
+            380.0
+        };
+        let max_menu_w = if matches!(menu, Menu::Ambient) { 332.0_f32 } else { 260.0_f32 };
+        let wf = if root_size.width > px(0.) {
+            (f32::from(root_size.width) - 24.0).clamp(210.0, max_menu_w)
+        } else {
+            max_menu_w
+        };
+        let pl = self.player.read(cx);
+        let est_h = match menu {
+            Menu::Main => {
+                let mut rows = 7usize;
+                if pl.audio_tracks().len() > 1 {
+                    rows += 1;
+                }
+                if pl.streams.as_ref().is_some_and(|s| !s.captions.is_empty()) {
+                    rows += 1;
+                }
+                12.0 + rows as f32 * 32.0
+            }
+            Menu::Quality => 34.0 + 8.0 + (pl.available_qualities().len() + 1) as f32 * 32.0,
+            Menu::Speed => 34.0 + 8.0 + 11.0 * 32.0 + 40.0,
+            Menu::Captions => {
+                let tracks = pl.streams.as_ref().map(|s| s.captions.len()).unwrap_or(0);
+                34.0 + 8.0 + (tracks + 2) as f32 * 32.0
+            }
+            Menu::Audio => 34.0 + 8.0 + pl.audio_tracks().len().max(1) as f32 * 32.0,
+            Menu::Equalizer => 34.0 + 8.0 + crate::player::controller::EQ_PRESETS.len() as f32 * 32.0,
+            Menu::Ambient => 348.0,
+            Menu::CaptionOptions => {
+                let bg = store::settings_snapshot().caption_background;
+                34.0 + 8.0 + if bg { 7.0 } else { 6.0 } * 40.0
+            }
+            Menu::CaptionPick(field) => {
+                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
+                let n = match field {
+                    CapField::Font => CAPTION_FONTS.len(),
+                    CapField::Color | CapField::BgColor => CAPTION_COLORS.len(),
+                    CapField::Size => CAPTION_SIZES.len(),
+                    CapField::Opacity | CapField::BgOpacity => CAPTION_OPACITIES.len(),
+                    CapField::Background => 2,
+                    CapField::Edge => CAPTION_EDGES.len(),
+                };
+                34.0 + 8.0 + n as f32 * 32.0
+            }
+        };
+        (wf, est_h.min(max_hf))
     }
 
     pub fn clear_hover(&mut self, cx: &mut Context<Self>) {
@@ -410,8 +641,10 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn finish_pointer_press(&mut self, cx: &mut Context<Self>) {
-        if self.press.take().is_some() && self.press_boosted {
+    pub(crate) fn finish_pointer_press(&mut self, cx: &mut Context<Self>) {
+        self.press = None;
+        if std::mem::take(&mut self.press_boosted) {
+            self.last_boost_ended_at = Some(Instant::now());
             self.player.update(cx, |p, _| p.end_boost());
             cx.notify();
         }
@@ -441,8 +674,10 @@ impl Render for PlayerView {
         let p = pal(cx);
         let pl = self.player.read(cx);
         let mini = self.mini;
-        if mini && self.menu.is_some() {
+        if mini && (self.menu.is_some() || self.closing_menu.is_some()) {
             self.menu = None;
+            self.closing_menu = None;
+            self.menu_zoom = crate::ui::MenuZoom::closed();
         }
         let paused = pl.paused;
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
@@ -758,7 +993,7 @@ impl Render for PlayerView {
                 .inset_0()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                         if this.pip {
                             if std::mem::take(&mut this.pip_move_echo) {
                                 return;
@@ -776,14 +1011,24 @@ impl Render for PlayerView {
                         let at = Instant::now();
                         this.press = Some(at);
                         this.press_boosted = false;
+                        let wh = window.window_handle();
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_millis(450)).await;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.press == Some(at) && this.drag_seek.is_none() {
-                                    this.press_boosted = true;
-                                    this.player.update(cx, |p, cx| p.start_boost(cx));
-                                    cx.notify();
-                                }
+                            let _ = cx.update(|cx| {
+                                let active = wh.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false);
+                                let _ = this.update(cx, |this, cx| {
+                                    if !active || !this.hovering {
+                                        if this.press == Some(at) {
+                                            this.press = None;
+                                        }
+                                        return;
+                                    }
+                                    if this.press == Some(at) && this.drag_seek.is_none() {
+                                        this.press_boosted = true;
+                                        this.player.update(cx, |p, cx| p.start_boost(cx));
+                                        cx.notify();
+                                    }
+                                });
                             });
                         })
                         .detach();
@@ -803,8 +1048,10 @@ impl Render for PlayerView {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     // the release that ends a press-and-hold, or a PiP window move, isn't a click
+                    this.press = None;
                     this.pip_press = None;
-                    if std::mem::take(&mut this.press_boosted) || std::mem::take(&mut this.pip_moved) {
+                    let just_ended_boost = this.last_boost_ended_at.take().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                    if std::mem::take(&mut this.press_boosted) || just_ended_boost || std::mem::take(&mut this.pip_moved) {
                         return;
                     }
                     if this.zone_seek.take().map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false) {
@@ -1181,7 +1428,7 @@ impl Render for PlayerView {
         if show || seek_bar_only {
             root = root.child(self.render_controls(time, duration, ui, seek_pill, seek_bar_only, window, cx));
         }
-        if let Some(m) = self.menu {
+        if let Some(m) = self.menu.or(self.closing_menu) {
             root = root.child(self.render_menu(m, window, cx));
         }
         let _ = p;
@@ -2006,7 +2253,7 @@ impl PlayerView {
                 .items_center()
                 .justify_center()
                 .size(if compact { px(32.) } else { px(40.) })
-                .rounded_full()
+                .rounded(px(8.))
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
                 .child(icon(name).size(icon_px).text_color(white()))
@@ -2051,9 +2298,12 @@ impl PlayerView {
             };
             div()
                 .id("c-time")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.))
                 .px_2()
-                .py_1()
-                .rounded_md()
+                .rounded(px(8.))
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2062,7 +2312,7 @@ impl PlayerView {
                     this.show_remaining = !this.show_remaining;
                     cx.notify();
                 }))
-                .child(text)
+                .child(div().line_height(relative(1.0)).pb(px(1.5)).child(text))
                 .into_any_element()
         };
 
@@ -2213,6 +2463,44 @@ impl PlayerView {
                 )
             });
 
+        let icon_sz = if compact { px(20.) } else { px(24.) };
+        let menu_open = self.menu.is_some();
+        if self.cc_swap.0 != caption_on {
+            self.cc_swap = (caption_on, std::time::Instant::now());
+        }
+        if self.settings_swap.0 != menu_open {
+            self.settings_swap = (menu_open, std::time::Instant::now());
+        }
+        if self.theater_swap.0 != st.theater_mode {
+            self.theater_swap = (st.theater_mode, std::time::Instant::now());
+        }
+        let swap_u = |at: std::time::Instant, window: &mut Window| -> f32 {
+            if !crate::ui::animations_enabled() {
+                return 1.0;
+            }
+            let raw = (at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+            if raw < 1.0 {
+                window.on_next_frame(|w, _| w.refresh());
+            }
+            raw
+        };
+        let cc_u = swap_u(self.cc_swap.1, window);
+        let settings_u = swap_u(self.settings_swap.1, window);
+        let theater_u = swap_u(self.theater_swap.1, window);
+        let ctl_swap_btn = |id: &'static str, outline: &str, filled_name: &str, is_filled: bool, u: f32| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(if compact { px(32.) } else { px(40.) })
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                .child(crate::ui::icon_swap(outline, filled_name, is_filled, u, icon_sz, white()))
+        };
+
         let right = div()
             .flex()
             .flex_none()
@@ -2222,17 +2510,32 @@ impl PlayerView {
             // Theater, Fullscreen
             .when(has_captions, |d| {
                 d.child(
-                    ctl_btn("c-cc", if caption_on { "captions-fill" } else { "captions-off" }).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
+                    ctl_swap_btn("c-cc", "captions-off", "captions-fill", caption_on, cc_u).tooltip(control_tip("Subtitles/CC", "c")).on_click(cx.listener(|this, _, _, cx| {
                         this.player.update(cx, |p, cx| p.toggle_captions(cx));
                     })),
                 )
             })
-            .child(ctl_btn("c-settings", if self.menu.is_some() { "settings-fill" } else { "settings" }).when(self.menu.is_none(), |b| b.tooltip(crate::ui::app::text_tooltip(translate("Settings")))).on_click(cx.listener(|this, _, _, cx| {
-                // a mouse-down here already closed an open menu (outside click); don't reopen it
-                let just_closed = this.menu_closed_at.elapsed() < std::time::Duration::from_millis(400);
-                this.menu = if this.menu.is_some() || just_closed { None } else { Some(Menu::Main) };
-                cx.notify();
-            })))
+            .child({
+                let sb = self.settings_btn_bounds.clone();
+                ctl_swap_btn("c-settings", "settings", "settings-fill", menu_open, settings_u)
+                    .relative()
+                    .child(canvas(move |b, _, _| sb.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .when(!menu_open, |b| b.tooltip(crate::ui::app::text_tooltip(translate("Settings"))))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.menu.is_some() && this.menu_zoom.is_open() {
+                            this.close_menu(cx);
+                        } else if this.closing_menu.is_some() {
+                            // Already closing (e.g. from mouse-down-out on this same click); finish closing.
+                            this.menu_closed_at = std::time::Instant::now();
+                        } else if this.menu_closed_at.elapsed() >= std::time::Duration::from_millis(220) {
+                            this.menu = Some(Menu::Main);
+                            this.closing_menu = None;
+                            this.menu_slide = None;
+                            this.menu_zoom = crate::ui::MenuZoom::open_now();
+                            cx.notify();
+                        }
+                    }))
+            })
             .when(!self.pip && !narrow, |d| {
                 d.child(ctl_btn("c-pip", "picture-in-picture").tooltip(control_tip("Picture-in-Picture", "i")).on_click(|_, window, cx| {
                     crate::ui::app::exit_fullscreen(window, cx);
@@ -2240,7 +2543,7 @@ impl PlayerView {
                 }))
             })
             .when(!ui.fullscreen && !self.pip && !narrow, |d| {
-                d.child(ctl_btn("c-theater", "rectangle-horizontal").tooltip(control_tip(if st.theater_mode { "Default view" } else { "Theater mode" }, "t")).on_click(|_, _, cx| {
+                d.child(ctl_swap_btn("c-theater", "rectangle-horizontal", "rectangle-horizontal-fill", st.theater_mode, theater_u).tooltip(control_tip(if st.theater_mode { "Default view" } else { "Theater mode" }, "t")).on_click(|_, _, cx| {
                     crate::ui::app::toggle_theater_mode(cx);
                 }))
             })
@@ -2414,8 +2717,18 @@ impl PlayerView {
             .with_animation("stats-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| d.opacity(t))
     }
 
-    fn render_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = pal(cx).accent;
+    fn build_menu_content(
+        &self,
+        menu: Menu,
+        s: f32,
+        accent: Hsla,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, Stateful<Div>, Option<AnyElement>) {
+        let sc = |v: f32| px(v * s);
+        let tc = |v: f32| px(v * crate::ui::zoom_text_scale(s));
+        let pfx = if closing { "pmc-" } else { "" };
+        let mid = |base: &str| SharedString::from(format!("{pfx}{base}"));
         let pl = self.player.read(cx);
         let row = |id: SharedString, icon_name: Option<&str>, label: String, value: Option<String>, active: bool| {
             let has_value = value.is_some();
@@ -2423,94 +2736,71 @@ impl PlayerView {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap_3()
-                .px_4()
-                .h_10()
+                .gap(sc(10.))
+                .mx(sc(6.))
+                .px(sc(10.))
+                .h(sc(32.))
+                .rounded(sc(8.))
                 .flex_none()
-                .w_full()
                 .overflow_hidden()
-                .cursor_pointer()
-                .text_sm()
+                .when(!closing, |d| d.cursor_pointer().hover(|st| st.bg(hsla(0., 0., 1., 0.1))))
+                .text_size(tc(14.))
                 .text_color(white())
-                .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                .child(div().w_5().flex_none().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size_5().text_color(white()))))
+                .child(div().w(sc(16.)).flex_none().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size(sc(16.)).text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size(sc(16.)).text_color(white()))))
                 .child(if has_value {
                     div().flex_none().whitespace_nowrap().child(label)
                 } else {
-                    div().flex_1().min_w_0().truncate().child(label)
+                    div().flex_1().min_w_0().whitespace_nowrap().truncate().child(label)
                 })
                 .when_some(value, |d, v| {
-                    d.child(div().flex_1().min_w_0().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(v))
-                        .child(icon("chevron-right").size_4().flex_none().text_color(white()))
+                    d.child(div().flex_1().min_w_0().whitespace_nowrap().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(v))
+                        .child(icon("chevron-right").size(sc(14.)).flex_none().text_color(white()))
                 })
         };
         let header = |title: &str, back: Menu, cx: &mut Context<Self>| {
             div()
-                .id("menu-back")
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_4()
-                .h_12()
-                .border_b_1()
-                .border_color(hsla(0., 0., 1., 0.2))
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(white())
-                .child(icon("chevron-left").size_5().text_color(white()))
-                .child(translate(title).to_string())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.menu = Some(back);
-                    cx.notify();
-                }))
+                .gap(sc(4.))
+                .px(sc(6.))
+                .pt(sc(6.))
+                .h(sc(34.))
+                .child(
+                    div()
+                        .id(mid("menu-back"))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(sc(4.))
+                        .px(sc(8.))
+                        .h(sc(28.))
+                        .rounded(sc(8.))
+                        .text_size(tc(14.))
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(white())
+                        .child(icon("chevron-left").size(sc(16.)).flex_none().text_color(white()))
+                        .child(div().min_w_0().truncate().line_height(relative(1.0)).pb(sc(1.)).child(translate(title).to_string()))
+                        .when(!closing, |d| {
+                            d.cursor_pointer()
+                                .hover(|st| st.bg(hsla(0., 0., 1., 0.12)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.navigate_menu(back, false, cx);
+                                }))
+                        }),
+                )
         };
-        let root_size = self.root_bounds.get().size;
-        let bottom_off = if self.pip { px(52.) } else { px(64.) };
-        let top_margin = if self.pip { px(36.) } else { px(12.) };
-        let max_h = if root_size.height > px(0.) {
-            (root_size.height - bottom_off - top_margin).clamp(px(64.), px(380.))
-        } else {
-            px(380.)
-        };
-        let menu_w = if root_size.width > px(0.) {
-            (root_size.width - px(24.)).clamp(px(210.), px(300.))
-        } else {
-            px(300.)
-        };
-        let panel = div()
-            .id("player-menu")
-            .flex()
-            .flex_col()
-            .absolute()
-            .right_3()
-            .bottom(bottom_off)
-            .w(menu_w)
-            .max_h(max_h)
-            .overflow_hidden()
-            .rounded_xl()
-            .bg(hsla(0., 0., 0.11, 0.92))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_hover(|h: &bool, window, _| crate::ui::widgets::set_scroll_hover("player-menu-wrap", *h, window))
-            // any press outside the menu closes it, anywhere in the window
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                if this.menu.is_some() {
-                    this.menu = None;
-                    crate::ui::widgets::set_scroll_hover("player-menu-wrap", false, window);
-                    this.menu_closed_at = std::time::Instant::now();
-                    cx.notify();
-                }
-            }));
         let mut top_header: Option<AnyElement> = None;
         let mut body = div()
-            .id("player-menu-body")
+            .id(mid("player-menu-body"))
             .flex()
             .flex_col()
             .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.menu_scroll)
-            .py_2();
+            .when(!closing, |d| d.overflow_y_scroll().track_scroll(&self.menu_scroll))
+            .when(closing, |d| d.overflow_hidden())
+            .pt(sc(if matches!(menu, Menu::Main) { 6.0 } else { 2.0 }))
+            .pb(sc(6.));
         let mut bottom_footer: Option<AnyElement> = None;
         match menu {
             Menu::Main => {
@@ -2520,7 +2810,6 @@ impl PlayerView {
                     let h = pl.current_height();
                     match (pl.quality, h) {
                         (_, 0) => translate("Auto").into(),
-                        // like youtube.com: "Auto (1080p)" while Auto picks
                         (0, h) => format!("{} ({h}p)", translate("Auto")),
                         (_, h) => format!("{h}p"),
                     }
@@ -2536,117 +2825,109 @@ impl PlayerView {
                 let autoplay = store::settings_snapshot().autoplay_next;
                 let speed = pl.speed;
                 let menu_toggle_row = |id: &'static str, icon_name: &'static str, label: &'static str, on: bool| {
+                    let sw_id = format!("pm-sw-{id}");
                     div()
-                        .id(id)
+                        .id(mid(id))
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .px_4()
-                        .h_10()
+                        .gap(sc(10.))
+                        .mx(sc(6.))
+                        .px(sc(10.))
+                        .h(sc(32.))
+                        .rounded(sc(8.))
                         .flex_none()
-                        .w_full()
-                        .cursor_pointer()
-                        .text_sm()
+                        .when(!closing, |d| d.cursor_pointer().hover(|st| st.bg(hsla(0., 0., 1., 0.1))))
+                        .text_size(tc(14.))
                         .text_color(white())
-                        .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                        .child(div().w_5().child(icon(icon_name).size_5().text_color(white())))
-                        .child(div().flex_1().child(translate(label)))
+                        .child(div().w(sc(16.)).child(icon(icon_name).size(sc(16.)).text_color(white())))
+                        .child(div().flex_1().whitespace_nowrap().child(translate(label)))
                         .child(
                             div()
                                 .relative()
-                                .w(px(36.))
-                                .h(px(20.))
+                                .w(sc(36.))
+                                .h(sc(20.))
                                 .rounded_full()
                                 .bg(if on { accent } else { hsla(0., 0., 1., 0.28) })
                                 .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .left(if on { px(18.) } else { px(2.) })
-                                        .size(px(16.))
-                                        .rounded_full()
-                                        .bg(white()),
+                                    canvas(
+                                        move |_, _, _| {},
+                                        move |bounds, _, window, _| {
+                                            let dot_x = crate::ui::switch_dot_left(&sw_id, on, 2.0 * s, 18.0 * s, window);
+                                            window.paint_quad(fill(
+                                                Bounds::new(bounds.origin + point(dot_x, px(2.0 * s)), size(px(16.0 * s), px(16.0 * s))),
+                                                white(),
+                                            ).corner_radii(Corners::all(px(8.0 * s))));
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
                                 ),
                         )
                 };
-                // youtube.com's order, top to bottom: Ambient mode, Annotations, Audio track,
-                // Subtitles/CC, Playback speed, Quality. The app's own audio options go
-                // first, where youtube.com has Stable Volume; Loop, Stats for nerds and the
-                // rest are in the right-click menu, as on youtube.com.
                 body = body
                     .child(
-                        menu_toggle_row("m-ao", "headphones", "Audio only", audio_only).on_click(cx.listener(move |t, _, _, cx| {
-                            t.player.update(cx, |p, cx| p.set_audio_only(!audio_only, cx));
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        menu_toggle_row("m-loop", "repeat", "Loop", loop_video).on_click(cx.listener(move |t, _, _, cx| {
-                            t.player.update(cx, |p, cx| {
-                                p.set_loop(!loop_video);
+                        menu_toggle_row("m-ao", "headphones", "Audio only", audio_only).when(!closing, |d| {
+                            d.on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| p.set_audio_only(!audio_only, cx));
                                 cx.notify();
-                            });
-                            cx.notify();
-                        })),
+                            }))
+                        }),
                     )
                     .child(
-                        div()
-                            .id("m-autoplay")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .h_10()
-                            .flex_none()
-                            .w_full()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(white())
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                            .child(div().w_5().child(icon("play").size_5().text_color(white())))
-                            .child(div().flex_1().child(translate("Autoplay")))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(36.))
-                                    .h(px(20.))
-                                    .rounded_full()
-                                    .bg(if autoplay { accent } else { hsla(0., 0., 1., 0.28) })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top(px(2.))
-                                            .left(if autoplay { px(18.) } else { px(2.) })
-                                            .size(px(16.))
-                                            .rounded_full()
-                                            .bg(white()),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |t, _, _, cx| {
+                        menu_toggle_row("m-loop", "repeat", "Loop", loop_video).when(!closing, |d| {
+                            d.on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| {
+                                    p.set_loop(!loop_video);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                    .child(
+                        menu_toggle_row("m-autoplay", "play", "Autoplay", autoplay).when(!closing, |d| {
+                            d.on_click(cx.listener(move |t, _, _, cx| {
                                 store::update_settings(|s| s.autoplay_next ^= true);
                                 cx.refresh_windows();
                                 t.poke(cx);
-                            })),
+                            }))
+                        }),
                     )
                     .child({
                         let cur = translate(crate::player::controller::eq_label(&store::settings_snapshot().eq_preset)).to_string();
-                        row("m-eq".into(), Some("sliders-horizontal"), translate("Equalizer").into(), Some(cur), false)
-                            .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Equalizer); cx.notify() }))
+                        row(mid("m-eq"), Some("sliders-horizontal"), translate("Equalizer").into(), Some(cur), false)
+                            .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Equalizer, true, cx))))
                     })
                     .child({
                         let ambient = store::settings_snapshot().ambilight;
-                        row("m-amb".into(), Some(if ambient { "sparkles-fill" } else { "sparkles" }), translate("Ambient light").into(), Some(translate(if ambient { "On" } else { "Off" }).into()), false)
-                            .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Ambient); cx.notify() }))
+                        row(mid("m-amb"), Some(if ambient { "sparkles-fill" } else { "sparkles" }), translate("Ambient light").into(), Some(translate(if ambient { "On" } else { "Off" }).into()), false)
+                            .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Ambient, true, cx))))
                     })
                     .when(audio_tracks.len() > 1, |d| {
-                        let cur = pl.audio_track.clone().unwrap_or_else(|| translate("Default").into());
-                        d.child(row("m-a".into(), Some("languages"), translate("Audio track").into(), Some(cur), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Audio); cx.notify() })))
+                        let cur_raw = pl.audio_track.clone().or_else(|| pl.default_audio_track());
+                        let cur = cur_raw
+                            .as_deref()
+                            .map(format_audio_track_label)
+                            .unwrap_or_else(|| translate("Default").into());
+                        d.child(
+                            row(mid("m-a"), Some("languages"), translate("Audio track").into(), Some(cur), false)
+                                .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Audio, true, cx)))),
+                        )
                     })
                     .when(pl.streams.as_ref().map(|s| !s.captions.is_empty()).unwrap_or(false), |d| {
-                        d.child(row("m-c".into(), Some(if pl.caption.is_some() { "captions-fill" } else { "captions-off" }), translate("Subtitles/CC").into(), Some(caption), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Captions); cx.notify() })))
+                        d.child(
+                            row(mid("m-c"), Some(if pl.caption.is_some() { "captions-fill" } else { "captions-off" }), translate("Subtitles/CC").into(), Some(caption), false)
+                                .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Captions, true, cx)))),
+                        )
                     })
-                    .child(row("m-s".into(), Some("gauge"), translate("Playback speed").into(), Some(speed_label(speed)), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Speed); cx.notify() })))
-                    .child(row("m-q".into(), Some("sliders-horizontal"), translate("Quality").into(), Some(q), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Quality); cx.notify() })));
+                    .child(
+                        row(mid("m-s"), Some("gauge"), translate("Playback speed").into(), Some(speed_label(speed)), false)
+                            .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Speed, true, cx)))),
+                    )
+                    .child(
+                        row(mid("m-q"), Some("sliders-horizontal"), translate("Quality").into(), Some(q), false)
+                            .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::Quality, true, cx)))),
+                    );
             }
             Menu::Quality => {
                 let cur = pl.quality;
@@ -2665,54 +2946,58 @@ impl PlayerView {
                     };
                     body = body.child(
                         div()
-                            .id(SharedString::from(format!("q-{q}")))
+                            .id(mid(&format!("q-{q}")))
                             .flex()
                             .items_center()
-                            .gap_3()
-                            .px_4()
-                            .h_10()
+                            .gap(sc(10.))
+                            .mx(sc(6.))
+                            .px(sc(10.))
+                            .h(sc(32.))
+                            .rounded(sc(8.))
                             .flex_none()
-                            .w_full()
-                            .cursor_pointer()
-                            .text_sm()
+                            .when(!closing, |d| d.cursor_pointer().hover(|st| st.bg(hsla(0., 0., 1., 0.1))))
+                            .text_size(tc(14.))
                             .text_color(white())
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                            .child(div().w_5().flex_none().when(q == cur, |d| d.child(icon("check").size_5().text_color(white()))))
+                            .child(div().w(sc(16.)).flex_none().when(q == cur, |d| d.child(icon("check").size(sc(16.)).text_color(white()))))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap(sc(6.))
                                     .flex_1()
+                                    .whitespace_nowrap()
                                     .child(format!("{q}p"))
                                     .when_some(badge, |d, b| {
-                                        d.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(accent).child(b))
+                                        d.child(div().text_size(tc(12.)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child(b))
                                     }),
                             )
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                // set_quality keeps it as the default only when "Remember last quality" is on
-                                t.player.update(cx, |p, cx| p.set_quality(q, cx));
-                                cx.notify();
-                            })),
+                            .when(!closing, |d| {
+                                d.on_click(cx.listener(move |t, _, _, cx| {
+                                    t.player.update(cx, |p, cx| p.set_quality(q, cx));
+                                    cx.notify();
+                                }))
+                            }),
                     );
                 }
-                // last, like youtube.com: the best the video offers, showing what plays now
                 let auto = if cur == 0 && playing > 0 { format!("{} ({playing}p)", translate("Auto")) } else { translate("Auto").to_string() };
-                body = body.child(row("q-auto".into(), None, auto, None, cur == 0).on_click(cx.listener(|t, _, _, cx| {
-                    t.player.update(cx, |p, cx| p.set_quality(0, cx));
-                    cx.notify();
-                })));
+                body = body.child(row(mid("q-auto"), None, auto, None, cur == 0).when(!closing, |d| {
+                    d.on_click(cx.listener(|t, _, _, cx| {
+                        t.player.update(cx, |p, cx| p.set_quality(0, cx));
+                        cx.notify();
+                    }))
+                }));
             }
             Menu::Speed => {
                 let cur = pl.speed;
                 top_header = Some(header("Playback speed", Menu::Main, cx).flex_none().into_any_element());
-                for s in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                for sp in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
                     body = body.child(
-                        row(SharedString::from(format!("s-{s}")), None, speed_label(s), None, (cur - s).abs() < 0.001)
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.player.update(cx, |p, cx| { p.set_speed(s); cx.notify() });
+                        row(mid(&format!("s-{sp}")), None, speed_label(sp), None, (cur - sp).abs() < 0.001).when(!closing, |d| {
+                            d.on_click(cx.listener(move |t, _, _, cx| {
+                                t.player.update(cx, |p, cx| { p.set_speed(sp); cx.notify() });
                                 cx.notify();
-                            })),
+                            }))
+                        }),
                     );
                 }
                 bottom_footer = Some(
@@ -2725,9 +3010,37 @@ impl PlayerView {
                         .py_2()
                         .border_t_1()
                         .border_color(hsla(0., 0., 1., 0.12))
-                        .child(div().id("s-dec").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.25))).text_color(white()).child("− 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() }))))
+                        .child(
+                            div()
+                                .id(mid("s-dec"))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(hsla(0., 0., 1., 0.15))
+                                .text_color(white())
+                                .child("− 0.05")
+                                .when(!closing, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.25)))
+                                        .on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s - 0.05); cx.notify() })))
+                                }),
+                        )
                         .child(div().text_color(white()).text_sm().child(format!("{:.2}x", cur)))
-                        .child(div().id("s-inc").px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).cursor_pointer().hover(|s| s.bg(hsla(0., 0., 1., 0.25))).text_color(white()).child("+ 0.05").on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() }))))
+                        .child(
+                            div()
+                                .id(mid("s-inc"))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(hsla(0., 0., 1., 0.15))
+                                .text_color(white())
+                                .child("+ 0.05")
+                                .when(!closing, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.25)))
+                                        .on_click(cx.listener(|t, _, _, cx| t.player.update(cx, |p, cx| { let s = p.speed; p.set_speed(s + 0.05); cx.notify() })))
+                                }),
+                        )
                         .into_any_element(),
                 );
             }
@@ -2736,39 +3049,47 @@ impl PlayerView {
                 let tracks = pl.streams.as_ref().map(|s| s.captions.clone()).unwrap_or_default();
                 top_header = Some(header("Subtitles/CC", Menu::Main, cx).flex_none().into_any_element());
                 body = body
-                    .child(row("cap-opts".into(), Some("settings"), translate("Options").into(), Some(String::new()), false).on_click(cx.listener(|t, _, _, cx| {
-                        t.menu = Some(Menu::CaptionOptions);
-                        cx.notify();
-                    })))
                     .child(
-                    row("cap-off".into(), None, translate("Off").into(), None, cur.is_none()).on_click(cx.listener(|t, _, _, cx| {
-                        t.player.update(cx, |p, cx| p.set_caption(None, cx));
-                        cx.notify();
-                    })),
-                );
+                        row(mid("cap-opts"), Some("settings"), translate("Options").into(), Some(String::new()), false)
+                            .when(!closing, |d| d.on_click(cx.listener(|t, _, _, cx| t.navigate_menu(Menu::CaptionOptions, true, cx)))),
+                    )
+                    .child(
+                        row(mid("cap-off"), None, translate("Off").into(), None, cur.is_none()).when(!closing, |d| {
+                            d.on_click(cx.listener(|t, _, _, cx| {
+                                t.player.update(cx, |p, cx| p.set_caption(None, cx));
+                                cx.notify();
+                            }))
+                        }),
+                    );
                 for (i, c) in tracks.iter().enumerate() {
                     body = body.child(
-                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && !c.name.contains("auto") { translate(" (auto-generated)") } else { "" }), None, cur == Some(i))
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));
-                                cx.notify();
-                            })),
+                        row(mid(&format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && !c.name.contains("auto") { translate(" (auto-generated)") } else { "" }), None, cur == Some(i))
+                            .when(!closing, |d| {
+                                d.on_click(cx.listener(move |t, _, _, cx| {
+                                    t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));
+                                    cx.notify();
+                                }))
+                            }),
                     );
                 }
             }
             Menu::Audio => {
-                let cur = pl.audio_track.clone();
+                let default_raw = pl.default_audio_track();
+                let cur = pl.audio_track.clone().or(default_raw);
                 let tracks = pl.audio_tracks();
                 top_header = Some(header("Audio track", Menu::Main, cx).flex_none().into_any_element());
-                for (i, t) in tracks.into_iter().enumerate() {
-                    let active = cur.as_deref() == Some(t.as_str());
-                    let t2 = t.clone();
+                for (i, tr) in tracks.into_iter().enumerate() {
+                    let active = cur.as_deref() == Some(tr.as_str());
+                    let display = format_audio_track_label(&tr);
+                    let t2 = tr;
                     body = body.child(
-                        row(SharedString::from(format!("at-{i}")), None, t, None, active).on_click(cx.listener(move |this, _, _, cx| {
-                            let t3 = t2.clone();
-                            this.player.update(cx, |p, cx| p.set_audio_track(Some(t3), cx));
-                            cx.notify();
-                        })),
+                        row(mid(&format!("at-{i}")), None, display, None, active).when(!closing, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                let t3 = t2.clone();
+                                this.player.update(cx, |p, cx| p.set_audio_track(Some(t3), cx));
+                                cx.notify();
+                            }))
+                        }),
                     );
                 }
             }
@@ -2776,57 +3097,66 @@ impl PlayerView {
                 let cur = store::settings_snapshot().eq_preset.clone();
                 top_header = Some(header("Equalizer", Menu::Main, cx).flex_none().into_any_element());
                 for &(value, label, _) in crate::player::controller::EQ_PRESETS {
-                    body = body.child(row(SharedString::from(format!("eq-{value}")), None, translate(label).into(), None, cur == value).on_click(cx.listener(move |t, _, _, cx| {
-                        t.player.update(cx, |p, cx| {
-                            p.set_eq_preset(value);
+                    body = body.child(row(mid(&format!("eq-{value}")), None, translate(label).into(), None, cur == value).when(!closing, |d| {
+                        d.on_click(cx.listener(move |t, _, _, cx| {
+                            t.player.update(cx, |p, cx| {
+                                p.set_eq_preset(value);
+                                cx.notify();
+                            });
                             cx.notify();
-                        });
-                        cx.notify();
-                    })));
+                        }))
+                    }));
                 }
             }
             Menu::Ambient => {
-                let s = store::settings_snapshot();
+                let st = store::settings_snapshot();
                 let mut hdr = header("Ambient light", Menu::Main, cx).justify_between().flex_none();
                 hdr = hdr.child(
                     div()
-                        .id("amb-reset")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
+                        .id(mid("amb-reset"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .px(sc(10.))
+                        .h(sc(28.))
+                        .rounded(sc(8.))
+                        .text_size(tc(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(0., 0., 1., 0.78))
-                        .hover(|st| st.bg(hsla(0., 0., 1., 0.14)).text_color(white()))
-                        .child(translate("Reset"))
-                        .on_click(cx.listener(|t, _, _, cx| {
-                            cx.stop_propagation();
-                            let d = store::Settings::default();
-                            store::update_settings(|s| {
-                                s.ambilight_blur = d.ambilight_blur;
-                                s.ambilight_spread = d.ambilight_spread;
-                                s.ambilight_fade = d.ambilight_fade;
-                                s.ambilight_opacity = d.ambilight_opacity;
-                                s.ambilight_layouts = d.ambilight_layouts;
-                            });
-                            t.player.update(cx, |p, _| p.refresh_ambient());
-                            cx.refresh_windows();
-                            cx.notify();
-                        })),
+                        .when(!closing, |d| {
+                            d.cursor_pointer()
+                                .hover(|st| st.bg(hsla(0., 0., 1., 0.14)).text_color(white()))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let d = store::Settings::default();
+                                    store::update_settings(|s| {
+                                        s.ambilight_blur = d.ambilight_blur;
+                                        s.ambilight_spread = d.ambilight_spread;
+                                        s.ambilight_fade = d.ambilight_fade;
+                                        s.ambilight_opacity = d.ambilight_opacity;
+                                        s.ambilight_layouts = d.ambilight_layouts;
+                                    });
+                                    t.player.update(cx, |p, _| p.refresh_ambient());
+                                    cx.refresh_windows();
+                                    cx.notify();
+                                }))
+                        })
+                        .child(div().line_height(relative(1.0)).pb(sc(1.)).child(translate("Reset"))),
                 );
                 top_header = Some(hdr.into_any_element());
 
-                let fade_label = if s.ambilight_fade == 0 {
+                let fade_label = if st.ambilight_fade == 0 {
                     translate("Off").to_string()
                 } else {
-                    format!("{:.1}s", s.ambilight_fade as f32 * 0.1)
+                    format!("{:.1}s", st.ambilight_fade as f32 * 0.1)
                 };
-                let spread_pct = ((s.ambilight_spread as f32 / 10.0).round() as u32).min(100);
+                let spread_pct = ((st.ambilight_spread as f32 / 10.0).round() as u32).min(100);
                 let sliders = [
-                    (0usize, "Blur", format!("{}%", s.ambilight_blur), (s.ambilight_blur as f32 / 100.0).clamp(0.0, 1.0)),
-                    (1usize, "Spread", format!("{spread_pct}%"), (s.ambilight_spread as f32 / 1000.0).clamp(0.0, 1.0)),
-                    (2usize, "Fade in duration", fade_label, (s.ambilight_fade as f32 / 50.0).clamp(0.0, 1.0)),
-                    (3usize, "Brightness", format!("{}%", s.ambilight_opacity), ((s.ambilight_opacity.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0)),
+                    (0usize, "Blur", format!("{}%", st.ambilight_blur), (st.ambilight_blur as f32 / 100.0).clamp(0.0, 1.0)),
+                    (1usize, "Spread", format!("{spread_pct}%"), (st.ambilight_spread as f32 / 1000.0).clamp(0.0, 1.0)),
+                    (2usize, "Fade in duration", fade_label, (st.ambilight_fade as f32 / 50.0).clamp(0.0, 1.0)),
+                    (3usize, "Brightness", format!("{}%", st.ambilight_opacity), ((st.ambilight_opacity.saturating_sub(20)) as f32 / 80.0).clamp(0.0, 1.0)),
                 ];
                 for (idx, label, val_str, frac) in sliders {
                     let cell = self.amb_bounds[idx].clone();
@@ -2849,13 +3179,25 @@ impl PlayerView {
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("amb-sl-{idx}")))
+                                    .id(mid(&format!("amb-sl-{idx}")))
                                     .h_5()
                                     .flex()
                                     .items_center()
-                                    .cursor_pointer()
                                     .relative()
-                                    .child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
+                                    .when(!closing, |d| {
+                                        d.cursor_pointer()
+                                            .child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().size_full())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |t, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    t.drag_amb = Some(idx);
+                                                    let f = Self::frac_in(t.amb_bounds[idx].get(), ev.position.x);
+                                                    Self::apply_amb_slider(idx, f, &t.player, cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    })
                                     .child(
                                         div()
                                             .relative()
@@ -2865,16 +3207,6 @@ impl PlayerView {
                                             .bg(hsla(0., 0., 1., 0.25))
                                             .child(div().h_full().rounded_full().w(relative(frac)).bg(accent))
                                             .child(div().absolute().top(px(-4.)).left(relative(frac)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white())),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |t, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            t.drag_amb = Some(idx);
-                                            let f = Self::frac_in(t.amb_bounds[idx].get(), ev.position.x);
-                                            Self::apply_amb_slider(idx, f, &t.player, cx);
-                                            cx.notify();
-                                        }),
                                     ),
                             ),
                     );
@@ -2894,28 +3226,30 @@ impl PlayerView {
                             .text_sm()
                             .child(div().text_color(white()).child(translate("Enable in layouts")))
                             .child(div().flex().gap_1().children([("all", "All"), ("default", "Default"), ("theater", "Theater")].into_iter().map(|(mode, lbl)| {
-                                let active = s.ambilight_layouts == mode;
+                                let active = st.ambilight_layouts == mode;
                                 div()
-                                    .id(SharedString::from(format!("amb-lay-{mode}")))
+                                    .id(mid(&format!("amb-lay-{mode}")))
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
-                                    .cursor_pointer()
                                     .bg(if active { accent.opacity(0.28) } else { hsla(0., 0., 1., 0.08) })
                                     .text_color(if active { accent } else { hsla(0., 0., 1., 0.85) })
-                                    .hover(|st| st.bg(hsla(0., 0., 1., 0.16)))
+                                    .when(!closing, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|st| st.bg(hsla(0., 0., 1., 0.16)))
+                                            .on_click(cx.listener(move |t, _, _, cx| {
+                                                store::update_settings(|st| st.ambilight_layouts = mode.into());
+                                                t.player.update(cx, |p, _| p.refresh_ambient());
+                                                cx.refresh_windows();
+                                                cx.notify();
+                                            }))
+                                    })
                                     .child(translate(lbl))
-                                    .on_click(cx.listener(move |t, _, _, cx| {
-                                        store::update_settings(|st| st.ambilight_layouts = mode.into());
-                                        t.player.update(cx, |p, _| p.refresh_ambient());
-                                        cx.refresh_windows();
-                                        cx.notify();
-                                    }))
                             }))),
                     )
                     .child(
                         div()
-                            .id("amb-toggle-row")
+                            .id(mid("amb-toggle-row"))
                             .mt_1()
                             .border_t_1()
                             .border_color(hsla(0., 0., 1., 0.12))
@@ -2925,10 +3259,25 @@ impl PlayerView {
                             .flex_none()
                             .items_center()
                             .justify_between()
-                            .cursor_pointer()
                             .text_sm()
                             .text_color(white())
-                            .hover(|st| st.bg(hsla(0., 0., 1., 0.08)))
+                            .when(!closing, |d| {
+                                d.cursor_pointer()
+                                    .hover(|st| st.bg(hsla(0., 0., 1., 0.08)))
+                                    .on_click(cx.listener(|t, _, _, cx| {
+                                        let next = !store::settings_snapshot().ambilight;
+                                        store::update_settings(|st| st.ambilight = next);
+                                        t.player.update(cx, |p, cx| {
+                                            if next {
+                                                p.refresh_ambient();
+                                            } else {
+                                                p.clear_ambient(cx);
+                                            }
+                                        });
+                                        cx.refresh_windows();
+                                        cx.notify();
+                                    }))
+                            })
                             .child(translate("Enabled"))
                             .child(
                                 div()
@@ -2936,87 +3285,89 @@ impl PlayerView {
                                     .w(px(36.))
                                     .h(px(20.))
                                     .rounded_full()
-                                    .bg(if s.ambilight { accent } else { hsla(0., 0., 1., 0.28) })
+                                    .bg(if st.ambilight { accent } else { hsla(0., 0., 1., 0.28) })
                                     .child(
-                                        div()
-                                            .absolute()
-                                            .top(px(2.))
-                                            .left(if s.ambilight { px(18.) } else { px(2.) })
-                                            .size(px(16.))
-                                            .rounded_full()
-                                            .bg(white()),
+                                        canvas(
+                                            move |_, _, _| {},
+                                            {
+                                                let on = st.ambilight;
+                                                move |bounds, _, window, _| {
+                                                    let dot_x = crate::ui::switch_dot_left("pm-sw-amb", on, 2.0, 18.0, window);
+                                                    window.paint_quad(fill(
+                                                        Bounds::new(bounds.origin + point(dot_x, px(2.)), size(px(16.), px(16.))),
+                                                        white(),
+                                                    ).corner_radii(Corners::all(px(8.))));
+                                                }
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
                                     ),
-                            )
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                let next = !store::settings_snapshot().ambilight;
-                                store::update_settings(|st| st.ambilight = next);
-                                t.player.update(cx, |p, cx| {
-                                    if next {
-                                        p.refresh_ambient();
-                                    } else {
-                                        p.clear_ambient(cx);
-                                    }
-                                });
-                                cx.refresh_windows();
-                                cx.notify();
-                            })),
+                            ),
                     );
             }
             Menu::CaptionOptions => {
                 use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
-                let s = store::settings_snapshot();
+                let st = store::settings_snapshot();
                 fn name<T: PartialEq>(list: &[(T, &'static str)], v: &T) -> String {
                     translate(list.iter().find(|(k, _)| k == v).map(|(_, l)| *l).unwrap_or("Custom")).to_string()
                 }
-                let font = CAPTION_FONTS.iter().find(|(k, _)| *k == s.caption_font).map(|(_, l)| *l).unwrap_or("Roboto");
-                let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == s.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
+                let font = CAPTION_FONTS.iter().find(|(k, _)| *k == st.caption_font).map(|(_, l)| *l).unwrap_or("Roboto");
+                let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == st.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
                 let mut rows = vec![
                     (CapField::Font, "Font family", translate(font).to_string()),
-                    (CapField::Color, "Font color", name(CAPTION_COLORS, &s.caption_color)),
-                    (CapField::Size, "Font size", name(CAPTION_SIZES, &s.caption_size)),
-                    (CapField::Opacity, "Font opacity", name(CAPTION_OPACITIES, &s.caption_opacity)),
-                    (CapField::Background, "Background", translate(if s.caption_background { "On" } else { "Off" }).to_string()),
+                    (CapField::Color, "Font color", name(CAPTION_COLORS, &st.caption_color)),
+                    (CapField::Size, "Font size", name(CAPTION_SIZES, &st.caption_size)),
+                    (CapField::Opacity, "Font opacity", name(CAPTION_OPACITIES, &st.caption_opacity)),
+                    (CapField::Background, "Background", translate(if st.caption_background { "On" } else { "Off" }).to_string()),
                 ];
-                if s.caption_background {
-                    rows.push((CapField::BgColor, "Background color", name(CAPTION_COLORS, &s.caption_bg_color)));
-                    rows.push((CapField::BgOpacity, "Background opacity", name(CAPTION_OPACITIES, &s.caption_bg_opacity)));
+                if st.caption_background {
+                    rows.push((CapField::BgColor, "Background color", name(CAPTION_COLORS, &st.caption_bg_color)));
+                    rows.push((CapField::BgOpacity, "Background opacity", name(CAPTION_OPACITIES, &st.caption_bg_opacity)));
                 } else {
                     rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
                 }
                 let mut hdr = header("Options", Menu::Captions, cx).justify_between().flex_none();
                 hdr = hdr.child(
                     div()
-                        .id("co-reset")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
+                        .id(mid("co-reset"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .px(sc(10.))
+                        .h(sc(28.))
+                        .rounded(sc(8.))
+                        .text_size(tc(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(0., 0., 1., 0.78))
-                        .hover(|st| st.bg(hsla(0., 0., 1., 0.14)).text_color(white()))
-                        .child(translate("Reset"))
-                        .on_click(cx.listener(|t, _, _, cx| {
-                            cx.stop_propagation();
-                            let d = store::Settings::default();
-                            store::update_settings(|s| {
-                                s.caption_font = d.caption_font;
-                                s.caption_color = d.caption_color;
-                                s.caption_size = d.caption_size;
-                                s.caption_opacity = d.caption_opacity;
-                                s.caption_background = d.caption_background;
-                                s.caption_bg_color = d.caption_bg_color;
-                                s.caption_bg_opacity = d.caption_bg_opacity;
-                                s.caption_edge = d.caption_edge;
-                            });
-                            t.player.read(cx).restyle_captions();
-                            cx.notify();
-                        })),
+                        .when(!closing, |d| {
+                            d.cursor_pointer()
+                                .hover(|st| st.bg(hsla(0., 0., 1., 0.14)).text_color(white()))
+                                .on_click(cx.listener(|t, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let d = store::Settings::default();
+                                    store::update_settings(|s| {
+                                        s.caption_font = d.caption_font;
+                                        s.caption_color = d.caption_color;
+                                        s.caption_size = d.caption_size;
+                                        s.caption_opacity = d.caption_opacity;
+                                        s.caption_background = d.caption_background;
+                                        s.caption_bg_color = d.caption_bg_color;
+                                        s.caption_bg_opacity = d.caption_bg_opacity;
+                                        s.caption_edge = d.caption_edge;
+                                    });
+                                    t.player.read(cx).restyle_captions();
+                                    cx.notify();
+                                }))
+                        })
+                        .child(div().line_height(relative(1.0)).pb(sc(1.)).child(translate("Reset"))),
                 );
                 top_header = Some(hdr.into_any_element());
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
                     body = body.child(
                         div()
-                            .id(SharedString::from(format!("co-{i}")))
+                            .id(mid(&format!("co-{i}")))
                             .flex()
                             .items_center()
                             .gap_3()
@@ -3025,17 +3376,18 @@ impl PlayerView {
                             .flex_none()
                             .w_full()
                             .overflow_hidden()
-                            .cursor_pointer()
                             .text_sm()
                             .text_color(white())
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                            .when(!closing, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
+                                    .on_click(cx.listener(move |t, _, _, cx| {
+                                        t.navigate_menu(Menu::CaptionPick(field), true, cx);
+                                    }))
+                            })
                             .child(div().flex_none().whitespace_nowrap().child(translate(label).to_string()))
                             .child(div().flex_1().min_w_0().truncate().text_right().text_color(hsla(0., 0., 1., 0.7)).child(value))
-                            .child(icon("chevron-right").size_4().flex_none().text_color(white()))
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.menu = Some(Menu::CaptionPick(field));
-                                cx.notify();
-                            })),
+                            .child(icon("chevron-right").size_4().flex_none().text_color(white())),
                     );
                 }
             }
@@ -3048,48 +3400,193 @@ impl PlayerView {
                 fn text(list: &'static [(&'static str, &'static str)], cur: &str, set: fn(&mut store::Settings, &'static str)) -> Vec<(&'static str, bool, Set)> {
                     list.iter().map(|&(v, l)| (l, v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
                 }
-                let s = store::settings_snapshot();
+                let st = store::settings_snapshot();
                 let (title, choices) = match field {
-                    CapField::Font => ("Font family", text(CAPTION_FONTS, &s.caption_font, |s, v| s.caption_font = v.into())),
-                    CapField::Color => ("Font color", num(CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v)),
-                    CapField::Size => ("Font size", num(CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v)),
-                    CapField::Opacity => ("Font opacity", num(CAPTION_OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v)),
-                    CapField::Background => ("Background", num(&[(0, "Off"), (1, "On")], s.caption_background as u32, |s, v| s.caption_background = v == 1)),
-                    CapField::BgColor => ("Background color", num(CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v)),
-                    CapField::BgOpacity => ("Background opacity", num(CAPTION_OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v)),
-                    CapField::Edge => ("Character edge style", text(CAPTION_EDGES, &s.caption_edge, |s, v| s.caption_edge = v.into())),
+                    CapField::Font => ("Font family", text(CAPTION_FONTS, &st.caption_font, |s, v| s.caption_font = v.into())),
+                    CapField::Color => ("Font color", num(CAPTION_COLORS, st.caption_color, |s, v| s.caption_color = v)),
+                    CapField::Size => ("Font size", num(CAPTION_SIZES, st.caption_size, |s, v| s.caption_size = v)),
+                    CapField::Opacity => ("Font opacity", num(CAPTION_OPACITIES, st.caption_opacity, |s, v| s.caption_opacity = v)),
+                    CapField::Background => ("Background", num(&[(0, "Off"), (1, "On")], st.caption_background as u32, |s, v| s.caption_background = v == 1)),
+                    CapField::BgColor => ("Background color", num(CAPTION_COLORS, st.caption_bg_color, |s, v| s.caption_bg_color = v)),
+                    CapField::BgOpacity => ("Background opacity", num(CAPTION_OPACITIES, st.caption_bg_opacity, |s, v| s.caption_bg_opacity = v)),
+                    CapField::Edge => ("Character edge style", text(CAPTION_EDGES, &st.caption_edge, |s, v| s.caption_edge = v.into())),
                 };
                 top_header = Some(header(title, Menu::CaptionOptions, cx).flex_none().into_any_element());
                 for (i, (label, active, set)) in choices.into_iter().enumerate() {
-                    body = body.child(row(SharedString::from(format!("cp-{i}")), None, translate(label).into(), None, active).on_click(cx.listener(move |t, _, _, cx| {
-                        let set = set.clone();
-                        store::update_settings(move |s| set(s));
-                        t.player.read(cx).restyle_captions();
-                        // back to the list, like youtube.com, to change something else
-                        t.menu = Some(Menu::CaptionOptions);
-                        cx.notify();
-                    })));
+                    body = body.child(row(mid(&format!("cp-{i}")), None, translate(label).into(), None, active).when(!closing, |d| {
+                        d.on_click(cx.listener(move |t, _, _, cx| {
+                            let set = set.clone();
+                            store::update_settings(move |s| set(s));
+                            t.player.read(cx).restyle_captions();
+                            t.navigate_menu(Menu::CaptionOptions, false, cx);
+                        }))
+                    }));
                 }
             }
         }
-        let header_h = if top_header.is_some() { px(48.) } else { px(0.) };
-        let footer_h = if bottom_footer.is_some() { px(48.) } else { px(0.) };
-        let body_max_h = (max_h - header_h - footer_h).max(px(40.));
-        let body_wrap = div()
+        (top_header, body, bottom_footer)
+    }
+
+    fn render_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (menu_op, s, done) = self.menu_zoom.sample(window);
+        if done {
+            self.menu = None;
+            self.closing_menu = None;
+            self.menu_slide = None;
+            return div().id("player-menu-wrap");
+        }
+        let is_anim = s < 0.999;
+        let sc = |v: f32| px(v * s);
+        let accent = pal(cx).accent;
+
+        let root_bounds = self.root_bounds.get();
+        let root_size = root_bounds.size;
+        let bottom_off = if self.pip { 52.0_f32 } else { 64.0_f32 };
+        let top_margin = if self.pip { 36.0_f32 } else { 12.0_f32 };
+        let max_hf = if root_size.height > px(0.) {
+            (f32::from(root_size.height) - bottom_off - top_margin).clamp(64.0, 380.0)
+        } else {
+            380.0
+        };
+        let (to_w, to_h) = self.menu_target_size(menu, root_size, cx);
+
+        const SLIDE_SECS: f32 = 0.22;
+        const SLIDE_PX: f32 = 36.0;
+        let active_slide = self.menu_slide.and_then(|(out_menu, forward, started)| {
+            if !crate::ui::animations_enabled() || is_anim {
+                return None;
+            }
+            let raw = (started.elapsed().as_secs_f32() / SLIDE_SECS).clamp(0.0, 1.0);
+            if raw < 1.0 {
+                window.on_next_frame(|w, _| w.refresh());
+                let u = 1.0 - (1.0 - raw).powi(3);
+                Some((out_menu, forward, u))
+            } else {
+                None
+            }
+        });
+        if active_slide.is_none() && self.menu_slide.is_some() {
+            self.menu_slide = None;
+        }
+
+        let (panel_w, panel_h) = if let Some((_, _, u)) = active_slide {
+            let (fw, fh) = self.menu_size_from;
+            (fw + (to_w - fw) * u, fh + (to_h - fh) * u)
+        } else {
+            (to_w, to_h)
+        };
+        self.menu_last_size = (panel_w, panel_h);
+
+        let final_x = (f32::from(root_size.width) - 12.0 - panel_w).max(8.0);
+        let final_y = (f32::from(root_size.height) - bottom_off - panel_h).max(top_margin);
+        let sb = self.settings_btn_bounds.get();
+        let (ox, oy) = if f32::from(sb.size.width) > 1.0 && f32::from(root_size.width) > 1.0 {
+            let c = sb.center();
+            (f32::from(c.x - root_bounds.origin.x), f32::from(c.y - root_bounds.origin.y))
+        } else {
+            (final_x + panel_w - 20.0, final_y + panel_h + 20.0)
+        };
+        let (wrap_x, wrap_y) = crate::ui::zoom_rect_origin(final_x, final_y, panel_w, panel_h, ox, oy, s);
+        let is_sliding = active_slide.is_some();
+        let record_menu = !is_anim && !is_sliding && self.menu_zoom.is_open();
+        let menu_bounds_cell = self.menu_bounds.clone();
+        let view_entity = cx.entity().downgrade();
+        let panel = div()
+            .id("player-menu")
             .relative()
-            .w_full()
-            .max_h(body_max_h)
+            .flex()
+            .flex_col()
+            .w(sc(panel_w))
+            .h(sc(panel_h))
+            .max_h(sc(max_hf))
             .overflow_hidden()
-            .child(body.max_h(body_max_h))
-            .children(crate::ui::widgets::hover_scrollbar_overlay("player-menu-wrap", &self.menu_scroll, window));
-        let panel = panel.children(top_header).child(body_wrap).children(bottom_footer);
+            .rounded(sc(12.))
+            .bg(hsla(0., 0., 0.11, 0.92))
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        if record_menu {
+                            menu_bounds_cell.set(b);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_hover(|h: &bool, window, _| crate::ui::widgets::set_scroll_hover("player-menu-wrap", *h, window))
+            // any press outside the menu closes it, anywhere in the window
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.menu.is_some() && this.menu_zoom.is_open() {
+                    this.close_menu(cx);
+                    crate::ui::widgets::set_scroll_hover("player-menu-wrap", false, window);
+                }
+            }));
+        let _ = view_entity;
+
+        let panel = if let Some((out_menu, forward, u)) = active_slide {
+            let (out_w, _) = self.menu_size_from;
+            let (out_hdr, out_body, out_ftr) = self.build_menu_content(out_menu, 1.0, accent, true, cx);
+            let out_hdr_h = if out_hdr.is_some() { 34.0 } else { 0.0 };
+            let out_ftr_h = if out_ftr.is_some() { 40.0 } else { 0.0 };
+            let out_body_max_h = px((max_hf - out_hdr_h - out_ftr_h).max(40.0));
+            let out_dx = if forward { -SLIDE_PX * u } else { SLIDE_PX * u };
+            let out_layer = div()
+                .absolute()
+                .top_0()
+                .left(px(out_dx))
+                .w(px(out_w))
+                .flex()
+                .flex_col()
+                .opacity((1.0 - u).clamp(0.0, 1.0))
+                .children(out_hdr)
+                .child(div().relative().w_full().max_h(out_body_max_h).overflow_hidden().child(out_body.max_h(out_body_max_h)))
+                .children(out_ftr);
+
+            let (in_hdr, in_body, in_ftr) = self.build_menu_content(menu, 1.0, accent, false, cx);
+            let in_hdr_h = if in_hdr.is_some() { 34.0 } else { 0.0 };
+            let in_ftr_h = if in_ftr.is_some() { 40.0 } else { 0.0 };
+            let in_body_max_h = px((max_hf - in_hdr_h - in_ftr_h).max(40.0));
+            let in_dx = if forward { SLIDE_PX * (1.0 - u) } else { -SLIDE_PX * (1.0 - u) };
+            let in_layer = div()
+                .absolute()
+                .top_0()
+                .left(px(in_dx))
+                .w(px(to_w))
+                .flex()
+                .flex_col()
+                .opacity(u.clamp(0.0, 1.0))
+                .children(in_hdr)
+                .child(div().relative().w_full().max_h(in_body_max_h).overflow_hidden().child(in_body.max_h(in_body_max_h)))
+                .children(in_ftr);
+
+            panel.child(out_layer).child(in_layer)
+        } else {
+            let (top_header, body, bottom_footer) = self.build_menu_content(menu, s, accent, false, cx);
+            let header_h = if top_header.is_some() { 34.0 } else { 0.0 };
+            let footer_h = if bottom_footer.is_some() { 40.0 } else { 0.0 };
+            let body_max_h = sc((max_hf - header_h - footer_h).max(40.0));
+            let body_wrap = div()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .max_h(body_max_h)
+                .overflow_hidden()
+                .child(body.max_h(body_max_h))
+                .children(crate::ui::widgets::hover_scrollbar_overlay("player-menu-wrap", &self.menu_scroll, window));
+            panel.children(top_header).child(body_wrap).children(bottom_footer)
+        };
         div()
             .id("player-menu-wrap")
             .absolute()
-            .right_3()
-            .bottom(bottom_off)
+            .left(px(wrap_x))
+            .top(px(wrap_y))
+            .opacity(menu_op)
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(panel.relative().right_0().bottom_0())
+            .child(panel)
     }
 }
 

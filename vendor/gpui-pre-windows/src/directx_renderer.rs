@@ -1606,8 +1606,8 @@ fn create_blur_textures(
 )> {
     let w = width.max(1);
     let h = height.max(1);
-    let bw = (w / 4).max(1);
-    let bh = (h / 4).max(1);
+    let bw = (w / 8).max(1);
+    let bh = (h / 8).max(1);
     let make_tex = |tw: u32, th: u32, bind: u32| -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: tw,

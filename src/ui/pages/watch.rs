@@ -474,7 +474,7 @@ impl WatchPage {
                         let at_bottom = {
                             let off: f32 = (-chat.scroll.offset().y).into();
                             let max: f32 = chat.scroll.max_offset().y.into();
-                            max <= 0.0 || off >= max - 40.0
+                            max <= 0.0 || off >= max - 12.0
                         };
                         let go = match res {
                             Ok(b) => {
@@ -567,6 +567,7 @@ impl WatchPage {
         }
         let header = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .px_3()
@@ -672,31 +673,39 @@ impl WatchPage {
         if let (Some(e), false) = (&chat.error, chat.messages.is_empty()) {
             list = list.child(div().py_2().text_xs().text_color(p.text3).child(translate(e).to_string()));
         }
-        let signed_in = crate::api::auth::signed_in();
-        let chat_placeholder = if crate::incognito::active() {
-            "Turn off Incognito to chat"
-        } else if signed_in {
-            "Chat…"
-        } else {
-            "Sign in to chat"
-        };
-        localize_placeholder(&chat.input, chat_placeholder, window, cx);
-        let input_row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .child(div().flex_1().min_w_0().child(Input::new(&chat.input).disabled(!signed_in || chat.sending)))
-            .when(signed_in, |d| {
-                d.child(icon_button("chat-send", "send", cx).on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(c) = &this.chat {
-                        let t = c.input.read(cx).value().to_string();
-                        this.send_chat(t, window, cx);
-                    }
-                })))
-            });
-        panel = panel.child(nested_scroll_with_bar("chat-wrap", &chat.scroll, list, window)).child(input_row);
+        // Temporarily hidden until live_chat/send_message uses the real endpoint token and client.
+        const CHAT_SEND_ENABLED: bool = false;
+        let chat_wrap = nested_scroll_with_bar("chat-wrap", &chat.scroll, list, window)
+            .when(height.is_some(), |d| d.flex_1().min_h_0().overflow_hidden());
+        panel = panel.child(chat_wrap);
+        if CHAT_SEND_ENABLED {
+            let signed_in = crate::api::auth::signed_in();
+            let chat_placeholder = if crate::incognito::active() {
+                "Turn off Incognito to chat"
+            } else if signed_in {
+                "Chat…"
+            } else {
+                "Sign in to chat"
+            };
+            localize_placeholder(&chat.input, chat_placeholder, window, cx);
+            let input_row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&chat.input).disabled(!signed_in || chat.sending)))
+                .when(signed_in, |d| {
+                    d.child(icon_button("chat-send", "send", cx).on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(c) = &this.chat {
+                            let t = c.input.read(cx).value().to_string();
+                            this.send_chat(t, window, cx);
+                        }
+                    })))
+                });
+            panel = panel.child(input_row);
+        }
         Some(panel.into_any_element())
     }
 
@@ -801,6 +810,8 @@ impl WatchPage {
                         if !s.hide_comments {
                             if let Some(t) = comments_token {
                                 this.load_comments(t, false, cx);
+                            } else {
+                                this.comments = None;
                             }
                         }
                     }
@@ -2859,8 +2870,7 @@ impl Render for WatchPage {
             Load::Ready(w) => Some(w.clone()),
             _ => None,
         };
-        let comments_loading = !settings.hide_comments && matches!(self.comments, Some(Load::Loading));
-        let watch_ready = info.is_some() && !comments_loading && !self.votes_pending;
+        let watch_ready = info.is_some();
         let primary_info: AnyElement = match (&self.info, &info) {
             (_, Some(w)) if watch_ready => {
                 let i = self.render_info(w, window, cx);
@@ -2939,8 +2949,9 @@ impl Render for WatchPage {
                     div()
                         .flex()
                         .flex_none()
-                        .gap_6()
-                        .px_6()
+                        .gap(px(20.))
+                        .pl_6()
+                        .pr(px(20.))
                         .pb_24()
                         .when(!two_col, |d| d.flex_col())
                         .child(div().w(primary_w).flex_none().child(primary_info))
@@ -2950,8 +2961,9 @@ impl Render for WatchPage {
             div()
                 .flex()
                 .justify_center()
-                .gap_6()
-                .px_6()
+                .gap(px(20.))
+                .pl_6()
+                .pr(px(20.))
                 .pb_24()
                 .when(!two_col, |d| d.flex_col())
                 .child(

@@ -502,7 +502,7 @@ impl Render for PlaylistPage {
                             .gap_2()
                             .h_9()
                             .px_4()
-                            .rounded_full()
+                            .rounded(px(10.))
                             .bg(p.chip_active_bg)
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)

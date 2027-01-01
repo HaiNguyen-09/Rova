@@ -197,6 +197,8 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
         .detach();
         return;
     }
+    trigger_pulse();
+    cx.refresh_windows();
     let fmt = format.unwrap_or_else(|| store::settings_snapshot().download_format.clone());
     // without yt-dlp only 360p (one combined stream) or audio can be saved
     let transcript = TRANSCRIPTS.iter().any(|(format, _)| *format == fmt);
@@ -292,7 +294,7 @@ pub fn pulse_progress(window: &mut Window, pending: bool) -> Option<f32> {
         return None;
     }
     let started = (*DOWNLOAD_PULSE_AT.lock())?;
-    if !pending {
+    if !pending && started.elapsed().as_secs_f32() >= 1.5 {
         *DOWNLOAD_PULSE_AT.lock() = None;
         return None;
     }

@@ -140,6 +140,14 @@ pub struct Settings {
     /// Connect to YouTube over IPv4 only. Many ISPs' IPv6 ranges get the
     /// "confirm you're not a bot" wall while IPv4 from the same line doesn't.
     pub ipv4_only: bool,
+    /// DNS over HTTPS mode: "default" (Cloudflare), "custom", or "off".
+    pub doh_mode: String,
+    /// Provider when `doh_mode == "custom"`: "cloudflare" or "custom".
+    pub doh_provider: String,
+    /// Custom DoH endpoint URL when `doh_mode == "custom"` and `doh_provider == "custom"`.
+    pub doh_custom_url: String,
+    /// Warn if secure DNS isn't available and falls back to system DNS.
+    pub doh_warn_fallback: bool,
     pub background_play: bool,
     pub independent_tab_playback: bool,
     // Tweaks (from YouTube patch sets like Morphe/ReVanced)
@@ -314,6 +322,10 @@ impl Default for Settings {
             jump_ahead: true,
             enhanced_bitrate: false,
             ipv4_only: true,
+            doh_mode: "default".into(),
+            doh_provider: "cloudflare".into(),
+            doh_custom_url: String::new(),
+            doh_warn_fallback: false,
             background_play: true,
             independent_tab_playback: true,
             ambilight: false,

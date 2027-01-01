@@ -1,21 +1,254 @@
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
-use std::time::Duration;
-use ureq::config::{ConfigBuilder, IpFamily};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+use ureq::config::{Config, ConfigBuilder, IpFamily};
 use ureq::typestate::AgentScope;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 pub const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOUDFLARE_DOH_URL: &str = "https://1.1.1.1/dns-query";
+
+/// Resolves the active DoH endpoint URL from settings, or `None` if Default (system DNS) or bypassed.
+pub fn doh_endpoint(settings: &crate::store::Settings) -> Option<String> {
+    if !settings.proxy.trim().is_empty() {
+        return None;
+    }
+    match settings.doh_mode.as_str() {
+        "custom" => match settings.doh_provider.as_str() {
+            "custom" => {
+                let url = settings.doh_custom_url.trim();
+                if url.starts_with("https://") {
+                    Some(url.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => Some(CLOUDFLARE_DOH_URL.to_string()),
+        },
+        // "default" uses the system DNS resolver
+        _ => None,
+    }
+}
+
+/// Display name for the selected DoH provider (used in status and toasts).
+pub fn doh_provider_label(settings: &crate::store::Settings) -> String {
+    if settings.doh_provider == "custom" {
+        let raw = settings.doh_custom_url.trim();
+        if raw.is_empty() {
+            "Custom".to_string()
+        } else {
+            raw.to_string()
+        }
+    } else {
+        "Cloudflare".to_string()
+    }
+}
+
+/// Actively checks whether a DoH endpoint resolves `www.youtube.com`.
+pub fn test_doh_connection(endpoint: &str) -> std::result::Result<(), String> {
+    if !endpoint.starts_with("https://") {
+        return Err("URL must start with https://".into());
+    }
+    static TEST_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(6)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    });
+    let sep = if endpoint.contains('?') { '&' } else { '?' };
+    let req_url = format!("{endpoint}{sep}name=www.youtube.com&type=A");
+    let resp = TEST_AGENT
+        .get(&req_url)
+        .header("Accept", "application/dns-json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(format!("HTTP {status}"));
+    }
+    let body: Value = resp.into_body().read_json().map_err(|e| e.to_string())?;
+    let ok = body
+        .get("Answer")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|a| {
+                a.get("type").and_then(Value::as_u64) == Some(1)
+                    && a.get("data").and_then(Value::as_str).is_some_and(|d| d.parse::<IpAddr>().is_ok())
+            })
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err("No valid DNS answer".into())
+    }
+}
+
+/// Human-readable status for Settings -> Network -> DNS over HTTPS.
+/// Returns `(kind, message)` where `kind` is `"on"`, `"warn"`, or `"off"`.
+pub fn doh_status(settings: &crate::store::Settings) -> (&'static str, String) {
+    if !settings.proxy.trim().is_empty() {
+        return ("off", "DNS over HTTPS is off (bypassed by proxy)".into());
+    }
+    match settings.doh_mode.as_str() {
+        "custom" => match settings.doh_provider.as_str() {
+            "custom" => {
+                let raw = settings.doh_custom_url.trim();
+                if raw.starts_with("https://") {
+                    let host = url::Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| raw.to_string());
+                    ("on", format!("DNS over HTTPS is using {host}"))
+                } else {
+                    ("warn", "Enter a valid https:// DoH provider URL".into())
+                }
+            }
+            _ => ("on", "DNS over HTTPS is using the provider Cloudflare".into()),
+        },
+        _ => ("off", "DNS over HTTPS is off".into()),
+    }
+}
+
+static DOH_CACHE: std::sync::LazyLock<Mutex<HashMap<(String, String, u8), (Vec<IpAddr>, Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug)]
+struct DohResolver {
+    endpoint: String,
+    fallback: DefaultResolver,
+}
+
+impl DohResolver {
+    fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            fallback: DefaultResolver::default(),
+        }
+    }
+
+    fn query_json(&self, host: &str, qtype: u8) -> Option<Vec<IpAddr>> {
+        let key = (self.endpoint.clone(), host.to_ascii_lowercase(), qtype);
+        {
+            let cache = DOH_CACHE.lock();
+            if let Some((ips, expires)) = cache.get(&key) {
+                if Instant::now() < *expires && !ips.is_empty() {
+                    return Some(ips.clone());
+                }
+            }
+        }
+        static DOH_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .http_status_as_error(false)
+                .build()
+                .new_agent()
+        });
+        let type_str = if qtype == 28 { "AAAA" } else { "A" };
+        let sep = if self.endpoint.contains('?') { '&' } else { '?' };
+        let req_url = format!("{}{sep}name={host}&type={type_str}", self.endpoint);
+        let resp = DOH_AGENT
+            .get(&req_url)
+            .header("Accept", "application/dns-json")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() >= 400 {
+            return None;
+        }
+        let body: Value = resp.into_body().read_json().ok()?;
+        let answers = body.get("Answer")?.as_array()?;
+        let mut ips = Vec::new();
+        let mut min_ttl = 300u64;
+        for ans in answers {
+            if ans.get("type").and_then(Value::as_u64) != Some(qtype as u64) {
+                continue;
+            }
+            if let Some(data) = ans.get("data").and_then(Value::as_str) {
+                if let Ok(ip) = data.parse::<IpAddr>() {
+                    ips.push(ip);
+                    if let Some(ttl) = ans.get("TTL").and_then(Value::as_u64) {
+                        min_ttl = min_ttl.min(ttl);
+                    }
+                }
+            }
+        }
+        if ips.is_empty() {
+            return None;
+        }
+        let ttl = Duration::from_secs(min_ttl.clamp(30, 600));
+        let mut cache = DOH_CACHE.lock();
+        if cache.len() > 512 {
+            let now = Instant::now();
+            cache.retain(|_, (_, exp)| *exp > now);
+            if cache.len() > 512 {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (ips.clone(), Instant::now() + ttl));
+        Some(ips)
+    }
+}
+
+impl Resolver for DohResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = match uri.host() {
+            Some(h) => h,
+            None => return self.fallback.resolve(uri, config, timeout),
+        };
+        let lower = host.to_ascii_lowercase();
+        if host.parse::<IpAddr>().is_ok() || lower == "localhost" || lower.ends_with(".local") {
+            return self.fallback.resolve(uri, config, timeout);
+        }
+        let port = uri.port_u16().unwrap_or_else(|| match uri.scheme_str() {
+            Some("http") => 80,
+            _ => 443,
+        });
+        let fam = config.ip_family();
+        let mut out = self.empty();
+        if fam != IpFamily::Ipv6Only {
+            if let Some(ips) = self.query_json(host, 1) {
+                for ip in ips {
+                    if out.len() < 16 {
+                        out.push(SocketAddr::new(ip, port));
+                    }
+                }
+            }
+        }
+        if fam != IpFamily::Ipv4Only && out.len() < 16 {
+            if let Some(ips) = self.query_json(host, 28) {
+                for ip in ips {
+                    if out.len() < 16 {
+                        out.push(SocketAddr::new(ip, port));
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        self.fallback.resolve(uri, config, timeout)
+    }
+}
 
 pub(crate) struct NetworkAgent(Mutex<Vec<CachedAgent>>);
 
 struct CachedAgent {
     family: IpFamily,
     proxy: String,
+    doh: String,
     agent: ureq::Agent,
 }
 
@@ -90,8 +323,9 @@ impl NetworkAgent {
         family: IpFamily,
         configure: impl FnOnce(ConfigBuilder<AgentScope>) -> ConfigBuilder<AgentScope>,
     ) -> ureq::Agent {
+        let doh = doh_endpoint(settings).unwrap_or_default();
         let mut cached = self.0.lock();
-        cached.retain(|c| c.proxy == settings.proxy);
+        cached.retain(|c| c.proxy == settings.proxy && c.doh == doh);
         if let Some(current) = cached.iter().find(|c| c.family == family) {
             return current.agent.clone();
         }
@@ -101,10 +335,16 @@ impl NetworkAgent {
                 builder = builder.proxy(Some(proxy));
             }
         }
-        let agent = builder.build().new_agent();
+        let cfg = builder.build();
+        let agent = if doh.is_empty() {
+            cfg.new_agent()
+        } else {
+            ureq::Agent::with_parts(cfg, DefaultConnector::default(), DohResolver::new(doh.clone()))
+        };
         cached.push(CachedAgent {
             family,
             proxy: settings.proxy.clone(),
+            doh,
             agent: agent.clone(),
         });
         agent

@@ -256,7 +256,7 @@ impl Render for AmbientPreview {
                     .rounded_lg()
                     .overflow_hidden()
                     .bg(rgb(0x000000))
-                    .when_some(self.frame.clone(), |d, f| d.child(img(f).size_full().object_fit(ObjectFit::Cover))),
+                    .when_some(self.frame.clone(), |d, f| d.child(img(f).size_full().rounded_lg().object_fit(ObjectFit::Cover))),
             );
 
         // Wireframe metadata under the video (no text, no icons, no images)
@@ -345,14 +345,14 @@ impl Render for AmbientPreview {
             );
         }
 
+        let mask_bg = p.bg;
+        let border_col = p.border;
         div()
             .relative()
             .w_full()
             .rounded_xl()
             .overflow_hidden()
             .bg(p.bg)
-            .border_1()
-            .border_color(p.border)
             .p_5()
             .child(if theater {
                 div()
@@ -372,6 +372,69 @@ impl Render for AmbientPreview {
                     .child(div().flex().flex_col().gap_3().w(video_w).flex_none().child(player_box).child(meta))
                     .child(upnext)
             })
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let r = 12.0f32;
+                        let k = 0.552_284_75f32 * r;
+                        let x0 = f32::from(bounds.origin.x);
+                        let y0 = f32::from(bounds.origin.y);
+                        let x1 = x0 + f32::from(bounds.size.width);
+                        let y1 = y0 + f32::from(bounds.size.height);
+                        let mut mask = PathBuilder::fill();
+                        // Top-left corner wedge
+                        mask.move_to(point(px(x0), px(y0)));
+                        mask.line_to(point(px(x0 + r), px(y0)));
+                        mask.cubic_bezier_to(
+                            point(px(x0), px(y0 + r)),
+                            point(px(x0 + r - k), px(y0)),
+                            point(px(x0), px(y0 + r - k)),
+                        );
+                        mask.close();
+                        // Top-right corner wedge
+                        mask.move_to(point(px(x1), px(y0)));
+                        mask.line_to(point(px(x1), px(y0 + r)));
+                        mask.cubic_bezier_to(
+                            point(px(x1 - r), px(y0)),
+                            point(px(x1), px(y0 + r - k)),
+                            point(px(x1 - r + k), px(y0)),
+                        );
+                        mask.close();
+                        // Bottom-right corner wedge
+                        mask.move_to(point(px(x1), px(y1)));
+                        mask.line_to(point(px(x1 - r), px(y1)));
+                        mask.cubic_bezier_to(
+                            point(px(x1), px(y1 - r)),
+                            point(px(x1 - r + k), px(y1)),
+                            point(px(x1), px(y1 - r + k)),
+                        );
+                        mask.close();
+                        // Bottom-left corner wedge
+                        mask.move_to(point(px(x0), px(y1)));
+                        mask.line_to(point(px(x0), px(y1 - r)));
+                        mask.cubic_bezier_to(
+                            point(px(x0 + r), px(y1)),
+                            point(px(x0), px(y1 - r + k)),
+                            point(px(x0 + r - k), px(y1)),
+                        );
+                        mask.close();
+                        if let Ok(path) = mask.build() {
+                            window.paint_path(path, mask_bg);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(border_col),
+            )
     }
 }
 
@@ -389,7 +452,13 @@ pub struct SettingsPage {
     /// open dropdown (by id) and when the last one closed (an outside click closes it
     /// right before the button's own click would reopen it)
     open_dd: Option<&'static str>,
+    closing_dd: Option<&'static str>,
+    dd_bounds: std::cell::RefCell<std::collections::HashMap<&'static str, std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>>>,
+    dd_zoom: crate::ui::MenuZoom,
+    dd_search: Entity<InputState>,
     dd_closed_at: std::time::Instant,
+    doh_state: DohCheckState,
+    doh_serial: u64,
     search: Entity<InputState>,
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
@@ -397,6 +466,79 @@ pub struct SettingsPage {
     amb_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 4],
     drag_amb: Option<usize>,
     _subs: Vec<Subscription>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DohCheckState {
+    Idle,
+    Connecting(String),
+    Connected(String),
+    Failed(String, String),
+}
+
+fn fold_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.to_lowercase().chars() {
+        let mapped = match ch {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' | 'ä' | 'å' => 'a',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'ü' | 'û' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
+            'đ' => 'd',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ş' => 's',
+            'ğ' => 'g',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn dropdown_matches(query: &str, name: &str, detail: &str) -> bool {
+    let q = fold_diacritics(query.trim());
+    if q.is_empty() {
+        return true;
+    }
+    let q_compact = q.replace([' ', '-', '_'], "");
+    let n = fold_diacritics(name);
+    let n_compact = n.replace([' ', '-', '_'], "");
+    let d = fold_diacritics(detail);
+    if n.contains(&q) || n_compact.contains(&q_compact) || d.contains(&q) {
+        return true;
+    }
+    let aliases: &[(&str, &[&str])] = &[
+        ("vn", &["vietnam", "viet nam", "vietnamese", "tieng viet"]),
+        ("vi", &["vietnam", "viet nam", "vietnamese", "tieng viet"]),
+        ("cn", &["china", "chinese", "trung quoc", "tieng trung"]),
+        ("zh", &["china", "chinese", "trung quoc", "tieng trung"]),
+        ("jp", &["japan", "japanese", "nhat ban", "tieng nhat"]),
+        ("ja", &["japan", "japanese", "nhat ban", "tieng nhat"]),
+        ("kr", &["korea", "korean", "han quoc", "tieng han"]),
+        ("ko", &["korea", "korean", "han quoc", "tieng han"]),
+        ("us", &["united states", "america", "my", "english", "hoa ky"]),
+        ("gb", &["united kingdom", "britain", "england", "anh"]),
+        ("uk", &["united kingdom", "britain", "england", "anh"]),
+        ("en", &["english", "tieng anh", "my", "anh"]),
+        ("fr", &["france", "french", "phap", "tieng phap"]),
+        ("de", &["germany", "german", "duc", "tieng duc"]),
+        ("ru", &["russia", "russian", "nga", "tieng nga"]),
+        ("th", &["thailand", "thai", "thai lan", "tieng thai"]),
+        ("es", &["spain", "spanish", "tay ban nha"]),
+        ("pt", &["portugal", "portuguese", "brazil", "bo dao nha"]),
+    ];
+    let code_lower = detail.trim().to_ascii_lowercase();
+    for &(code, kws) in aliases {
+        if code_lower == code || n.contains(kws[0]) {
+            if kws.iter().any(|kw| kw.contains(&q) || q_compact.contains(&kw.replace(' ', ""))) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 type Setter = fn(&mut Settings, String);
@@ -410,6 +552,7 @@ impl SettingsPage {
             ("sb_server", s.sponsorblock_server.clone(), "https://sponsor.ajay.app", |s, v| s.sponsorblock_server = v),
             ("ytdlp", s.ytdlp_path.clone(), "yt-dlp (from PATH)", |s, v| s.ytdlp_path = v),
             ("proxy", s.proxy.clone(), "e.g. socks5://127.0.0.1:9050 or http://host:port", |s, v| s.proxy = v),
+            ("doh_custom_url", s.doh_custom_url.clone(), "https://dns.google/dns-query", |s, v| s.doh_custom_url = v),
             ("external", s.external_player.clone(), "Automatic", |s, v| s.external_player = v),
             ("download_dir", s.download_dir.clone(), "Download folder", |s, v| s.download_dir = v),
             ("download_name", s.download_name.clone(), "{title} [{id}]", |s, v| s.download_name = v),
@@ -428,13 +571,19 @@ impl SettingsPage {
             subs.push(cx.subscribe_in(&st, window, move |this: &mut Self, st, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = st.read(cx).value().trim().to_string();
-                    let changed = key == "sb_user_id" && v != store::settings_snapshot().sb_user_id;
+                    let changed_sb = key == "sb_user_id" && v != store::settings_snapshot().sb_user_id;
+                    let changed_doh = key == "doh_custom_url" && v != store::settings_snapshot().doh_custom_url;
                     store::update_settings(|s| setter(s, v));
-                    if changed {
+                    if changed_sb {
                         this.load_sb_stats(cx);
                     }
+                    if changed_doh {
+                        this.verify_doh(cx);
+                    }
                     if matches!(ev, InputEvent::PressEnter { .. }) {
-                        toast(cx, t("Saved"));
+                        if !changed_doh {
+                            toast(cx, t("Saved"));
+                        }
                     }
                 }
             }));
@@ -461,6 +610,12 @@ impl SettingsPage {
                 cx.notify();
             }
         }));
+        let dd_search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search…")));
+        subs.push(cx.subscribe_in(&dd_search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         let ambient_preview = cx.new(|_| AmbientPreview::new());
         let mut page = Self {
             group: Group::Appearance,
@@ -472,7 +627,13 @@ impl SettingsPage {
             ffmpeg_found: None,
             tools_gen: crate::downloads::tools_generation(),
             open_dd: None,
+            closing_dd: None,
+            dd_bounds: std::cell::RefCell::new(std::collections::HashMap::new()),
+            dd_zoom: crate::ui::MenuZoom::closed(),
+            dd_search,
             dd_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            doh_state: DohCheckState::Idle,
+            doh_serial: 0,
             search,
             sb_stats: None,
             sb_serial: 0,
@@ -777,6 +938,7 @@ fn stacked_row(title: &str, desc: &str, control: impl IntoElement, cx: &App) -> 
 
 fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &App) -> impl IntoElement {
     let p = pal(cx);
+    let sw_id = format!("st-{id}");
     div()
         .id(id)
         .flex_none()
@@ -786,7 +948,20 @@ fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &App) ->
         .rounded_full()
         .cursor_pointer()
         .bg(if on { p.accent } else { p.hover })
-        .child(div().absolute().top(px(3.)).left(if on { px(21.) } else { px(3.) }).size(px(16.)).rounded_full().bg(white()))
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let dot_x = crate::ui::switch_dot_left(&sw_id, on, 3.0, 21.0, window);
+                    window.paint_quad(fill(
+                        Bounds::new(bounds.origin + point(dot_x, px(3.)), size(px(16.), px(16.))),
+                        white(),
+                    ).corner_radii(Corners::all(px(8.))));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
         .on_click(move |_, window, cx| {
             store::update_settings(|s| set(s, !on));
             after_change(id, window, cx);
@@ -825,8 +1000,21 @@ fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &s
 
 fn accent_swatches(cur: u32, cx: &App) -> Div {
     let p = pal(cx);
-    let mut d = div().flex().flex_none().items_center().gap_2();
-    for (c, name) in [(0xff0033u32, "Red"), (0xf0307e, "Pink"), (0xab47bc, "Purple"), (0x3ea6ff, "Blue"), (0x00bfa5, "Teal"), (0x2ba640, "Green"), (0xffa000, "Amber")] {
+    let mut d = div().flex().flex_wrap().justify_end().max_w(px(420.)).items_center().gap_1p5();
+    for (c, name) in [
+        (0xff0033u32, "Red"),
+        (0xe11d48, "Rose"),
+        (0xf0307e, "Pink"),
+        (0xab47bc, "Purple"),
+        (0x6366f1, "Indigo"),
+        (0x3ea6ff, "Blue"),
+        (0x06b6d4, "Cyan"),
+        (0x00bfa5, "Teal"),
+        (0x10b981, "Emerald"),
+        (0x2ba640, "Green"),
+        (0xf97316, "Orange"),
+        (0xffa000, "Amber"),
+    ] {
         let active = c == cur;
         d = d.child(
             div()
@@ -882,13 +1070,75 @@ impl SettingsPage {
         self.select("app-language", label, 280., items, set_app_language, cx)
     }
 
+    fn verify_doh(&mut self, cx: &mut Context<Self>) {
+        let s = store::settings_snapshot();
+        if s.doh_mode != "custom" || !s.proxy.trim().is_empty() {
+            self.doh_serial = self.doh_serial.wrapping_add(1);
+            self.doh_state = DohCheckState::Idle;
+            cx.notify();
+            return;
+        }
+        let label = crate::api::http::doh_provider_label(&s);
+        let Some(endpoint) = crate::api::http::doh_endpoint(&s) else {
+            self.doh_serial = self.doh_serial.wrapping_add(1);
+            self.doh_state = DohCheckState::Failed(label, "Enter a valid https:// DoH provider URL".into());
+            cx.notify();
+            return;
+        };
+        self.doh_serial = self.doh_serial.wrapping_add(1);
+        let serial = self.doh_serial;
+        self.doh_state = DohCheckState::Connecting(label.clone());
+        toast(cx, tf!("Connecting to {0}", label));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = blocking(move || crate::api::http::test_doh_connection(&endpoint)).await;
+            let _ = this.update(cx, |page, cx| {
+                if page.doh_serial != serial {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        page.doh_state = DohCheckState::Connected(label.clone());
+                        toast(cx, tf!("Connected successfully to {0}", label));
+                    }
+                    Err(e) => {
+                        page.doh_state = DohCheckState::Failed(label.clone(), e);
+                        if store::settings_snapshot().doh_warn_fallback {
+                            toast(cx, tf!("Couldn't connect to {0}", label));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// A dropdown button: `items` are (label, detail, active, value).
     fn select<T: Clone + 'static>(&self, id: &'static str, label: String, width: f32, items: Vec<(String, String, bool, T)>, set: fn(&mut Settings, T), cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
-        let open = self.open_dd == Some(id);
+        let blur = store::settings_snapshot().sidebar_blur;
+        let menu_bg: Hsla = if !blur {
+            p.surface2
+        } else if p.dark {
+            hsla(0., 0., 0.12, 0.72)
+        } else {
+            p.surface2.opacity(0.78)
+        };
+        let is_open = self.open_dd == Some(id);
+        let is_closing = self.closing_dd == Some(id) && self.dd_zoom.is_closing();
+        let searchable = matches!(id, "app-language" | "dd-lang" | "dd-region");
+        let trigger_bounds = self
+            .dd_bounds
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| std::rc::Rc::new(std::cell::Cell::new(Bounds::default())))
+            .clone();
+        let tb_for_canvas = trigger_bounds.clone();
         let mut el = div().relative().flex_none().w(px(width)).child(
             div()
                 .id(id)
+                .relative()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -897,76 +1147,223 @@ impl SettingsPage {
                 .h_9()
                 .rounded_lg()
                 .border_1()
-                .border_color(if open { p.accent } else { p.border })
+                .border_color(if is_open { p.accent } else { p.border })
                 .bg(p.bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            tb_for_canvas.set(b);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text).child(label))
-                .child(icon(if open { "chevron-up" } else { "chevron-down" }).size_4().text_color(p.text2))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let just_closed = this.dd_closed_at.elapsed() < std::time::Duration::from_millis(300);
-                    this.open_dd = if this.open_dd == Some(id) || just_closed { None } else { Some(id) };
+                .child(icon(if is_open { "chevron-up" } else { "chevron-down" }).size_4().text_color(p.text2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let just_closed = this.dd_closed_at.elapsed() < std::time::Duration::from_millis(220);
+                    if this.open_dd == Some(id) && this.dd_zoom.is_open() {
+                        this.closing_dd = Some(id);
+                        this.open_dd = None;
+                        this.dd_zoom.start_close();
+                        this.dd_closed_at = std::time::Instant::now();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_secs_f32(crate::ui::MENU_CLOSE_SECS + 0.02)).await;
+                            let _ = this.update(cx, |page, cx| {
+                                if page.closing_dd == Some(id) {
+                                    page.closing_dd = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    } else if this.closing_dd != Some(id) && !just_closed {
+                        this.open_dd = Some(id);
+                        this.closing_dd = None;
+                        this.dd_zoom = crate::ui::MenuZoom::open_now();
+                        if searchable {
+                            this.dd_search.update(cx, |inp, cx| inp.set_value("", window, cx));
+                            let fh = this.dd_search.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                    }
                     cx.notify();
                 })),
         );
-        if open {
-            let mut list = div()
-                .id(SharedString::from(format!("{id}-list")))
-                .occlude()
+        if is_open || is_closing {
+            let dd_query = if searchable {
+                self.dd_search.read(cx).value().to_string()
+            } else {
+                String::new()
+            };
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|(name, detail, _, _)| !searchable || dropdown_matches(&dd_query, name, detail))
+                .collect();
+            let list_id = SharedString::from(format!("{id}-list"));
+            let mut list_rows = div()
+                .id(SharedString::from(format!("{id}-rows")))
                 .flex()
                 .flex_col()
-                // short enough to fit above or below the button in any window
-                .max_h(px(340f32.min(f32::from(cx.global::<crate::ui::app::UiState>().viewport.height) * 0.5 - 48.).max(120.)))
+                .max_h(px(300f32.min(f32::from(cx.global::<crate::ui::app::UiState>().viewport.height) * 0.5 - 88.).max(110.)))
                 .overflow_y_scroll()
-                .py_1()
-                .rounded_lg()
-                .bg(p.surface2)
-                .border_1()
-                .border_color(p.border)
-                .shadow_lg()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_dd = None;
-                    this.dd_closed_at = std::time::Instant::now();
-                    cx.notify();
-                }));
-            for (i, (name, detail, active, v)) in items.into_iter().enumerate() {
-                list = list.child(
+                .py_1();
+            if filtered.is_empty() {
+                list_rows = list_rows.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(t("No matches")),
+                );
+            }
+            for (i, (name, detail, active, v)) in filtered.into_iter().enumerate() {
+                list_rows = list_rows.child(
                     div()
                         .id(SharedString::from(format!("{id}-opt{i}")))
                         .flex()
                         .items_center()
                         .gap_3()
-                        .px_3()
+                        .mx_1()
+                        .px_2p5()
                         .py_1p5()
+                        .rounded_md()
                         .cursor_pointer()
                         .text_sm()
                         .text_color(p.text)
                         .when(active, |d| d.bg(p.hover).font_weight(FontWeight::MEDIUM))
                         .hover(move |s| s.bg(p.hover))
-                        .child(div().w_4().child(if active { icon("check").size_4().text_color(p.accent).into_any_element() } else { div().into_any_element() }))
-                        .child(div().flex_1().child(name))
-                        .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(p.text2).child(detail)))
+                        .child(div().w_4().flex_none().child(if active { icon("check").size_4().text_color(p.accent).into_any_element() } else { div().into_any_element() }))
+                        .child(div().flex_1().min_w_0().whitespace_nowrap().truncate().child(name))
+                        .when(!detail.is_empty(), |d| d.child(div().flex_none().text_xs().text_color(p.text2).child(detail)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let v = v.clone();
                             store::update_settings(|s| set(s, v));
+                            this.closing_dd = Some(id);
                             this.open_dd = None;
+                            this.dd_zoom.start_close();
+                            this.dd_closed_at = std::time::Instant::now();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(std::time::Duration::from_secs_f32(crate::ui::MENU_CLOSE_SECS + 0.02)).await;
+                                let _ = this.update(cx, |page, cx| {
+                                    if page.closing_dd == Some(id) {
+                                        page.closing_dd = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            if id == "doh_prov" {
+                                this.verify_doh(cx);
+                            }
                             after_change(id, window, cx);
                             cx.notify();
                         })),
                 );
             }
-            let list = list.with_animation(
-                SharedString::from(format!("{id}-in")),
-                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |d, t| d.opacity(t).mt(px((1. - t) * -6.)),
-            );
-            // Anchored at the button: the list opens below it, or above it when
-            // the window has no room below. The 40px top padding is the button's
-            // height, so in either case the list sits just beside the button.
+            let dd_entity = cx.entity().clone();
+            let list_el = div()
+                .id(list_id)
+                .when(is_open, |d| d.occlude())
+                .relative()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded_xl()
+                .when(blur, |d| d.child(crate::ui::backdrop_blur_layer(px(12.), menu_bg)))
+                .when(!blur, |d| d.bg(p.surface2).border_1().border_color(p.border))
+                .shadow_xl()
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    if this.open_dd == Some(id) && this.dd_zoom.is_open() {
+                        this.closing_dd = Some(id);
+                        this.open_dd = None;
+                        this.dd_zoom.start_close();
+                        this.dd_closed_at = std::time::Instant::now();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_secs_f32(crate::ui::MENU_CLOSE_SECS + 0.02)).await;
+                            let _ = this.update(cx, |page, cx| {
+                                if page.closing_dd == Some(id) {
+                                    page.closing_dd = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .when(searchable, |d| {
+                            d.child(
+                                div()
+                                    .p_1p5()
+                                    .border_b_1()
+                                    .border_color(if p.dark { hsla(0., 0., 1., 0.12) } else { p.border })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2p5()
+                                            .h_8()
+                                            .rounded_lg()
+                                            .bg(if p.dark { hsla(0., 0., 1., 0.06) } else { hsla(0., 0., 0., 0.05) })
+                                            .child(icon("search").size_3p5().text_color(p.text2))
+                                            .child(div().flex_1().min_w_0().child(Input::new(&self.dd_search).appearance(false))),
+                                    ),
+                            )
+                        })
+                        .child(nested_scroll(SharedString::from(format!("{id}-wrap")), list_rows)),
+                );
+            let list = if crate::ui::animations_enabled() {
+                if is_closing {
+                    let dd_e2 = dd_entity.clone();
+                    let list_id_close = SharedString::from(format!("{id}-close"));
+                    list_el.relative().with_animation(
+                        list_id_close,
+                        Animation::new(std::time::Duration::from_secs_f32(crate::ui::MENU_CLOSE_SECS)).with_easing(|t| 1.0 - t * t * t),
+                        move |d, p| {
+                            if p <= 0.01 {
+                                let _ = &dd_e2;
+                            }
+                            d.opacity(p).top(px((1.0 - p) * -6.0))
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    let list_id_open = SharedString::from(format!("{id}-open"));
+                    list_el.relative().with_animation(
+                        list_id_open,
+                        Animation::new(std::time::Duration::from_secs_f32(crate::ui::MENU_OPEN_SECS)).with_easing(ease_out_quint()),
+                        |d, t| d.opacity(t).top(px((1.0 - t) * -6.0)),
+                    )
+                    .into_any_element()
+                }
+            } else {
+                list_el.into_any_element()
+            };
+            let tb = trigger_bounds.get();
+            let anchored_el = if f32::from(tb.size.width) > 1.0 {
+                anchored()
+                    .attach(tb, Anchor::BottomLeft)
+                    .offset(point(px(0.), px(4.)))
+                    .child(div().w(px(width)).child(list))
+            } else {
+                anchored()
+                    .snap_to_window_with_margin(px(8.))
+                    .child(div().w(px(width)).pt(px(40.)).child(list))
+            };
             el = el.child(
                 div().absolute().top_0().left_0().w_full().child(
-                    deferred(anchored().child(div().w(px(width)).pt(px(40.)).child(nested_scroll(SharedString::from(format!("{id}-wrap")), list))))
-                        .with_priority(5),
+                    deferred(anchored_el).with_priority(5),
                 ),
             );
         }
@@ -984,7 +1381,7 @@ impl SettingsPage {
         let s = store::settings_snapshot();
         card(cx)
             .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
-            .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
+            .child(row("Accent color", "", accent_swatches(s.accent, cx), cx))
             .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
             .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
             .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
@@ -1750,30 +2147,231 @@ impl SettingsPage {
 
     fn network(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
-        card(cx)
-            .child(row(
-                "Playback client",
-                "Which YouTube app Rova presents itself as to get video streams. Try another one if videos stop playing or fail to load.",
-                self.choice(
-                    "sb2",
-                    &[
-                        ("auto".to_string(), "Auto (recommended)"),
-                        ("tv".to_string(), "TV (plays with your sign-in)"),
-                        ("visionos".to_string(), "visionOS"),
-                        ("android_vr".to_string(), "Android VR"),
-                        ("ytdlp".to_string(), "yt-dlp"),
-                    ],
-                    if s.stream_backend == "innertube" { "visionos".to_string() } else { s.stream_backend.clone() },
-                    |s, v| {
-                        s.stream_backend = v;
-                        crate::api::streams::clear_cache();
-                    },
-                    cx,
+        let p = pal(cx);
+        let is_custom = s.doh_mode == "custom";
+        let (badge_bg, badge_icon, status_msg): (Hsla, &'static str, String) = if !s.proxy.trim().is_empty() {
+            (
+                if p.dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.12) },
+                "circle-minus-fill",
+                "DNS over HTTPS is off (bypassed by proxy)".into(),
+            )
+        } else if !is_custom {
+            (
+                if p.dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.12) },
+                "circle-minus-fill",
+                "DNS over HTTPS is off".into(),
+            )
+        } else {
+            match &self.doh_state {
+                DohCheckState::Connecting(name) => (p.accent, "loader-circle", format!("Connecting to {name}…")),
+                DohCheckState::Connected(name) => (
+                    if p.dark { rgb(0x166534).into() } else { rgb(0x15803d).into() },
+                    "circle-check-fill",
+                    format!("DNS over HTTPS is using {name}"),
                 ),
-                cx,
-            ))
-            .child(row("Use IPv4 only", "Force IPv4 for new requests. Turn this off if YouTube flags your IPv4 connection.", switch("ipv4", s.ipv4_only, |s, v| s.ipv4_only = v, cx), cx))
-            .child(row("Proxy", "Restart required", text_field(&self.input("proxy"), 320., cx), cx))
+                DohCheckState::Failed(name, _) => (
+                    rgb(0xe05252).into(),
+                    "circle-alert",
+                    format!("Couldn't connect to {name}"),
+                ),
+                DohCheckState::Idle => {
+                    let (kind, msg) = crate::api::http::doh_status(&s);
+                    match kind {
+                        "on" => (
+                            if p.dark { rgb(0x166534).into() } else { rgb(0x15803d).into() },
+                            "circle-check-fill",
+                            msg,
+                        ),
+                        "warn" => (rgb(0xffa000).into(), "circle-alert", msg),
+                        _ => (
+                            if p.dark { hsla(0., 0., 1., 0.16) } else { hsla(0., 0., 0., 0.12) },
+                            "circle-minus-fill",
+                            msg,
+                        ),
+                    }
+                }
+            }
+        };
+        let radio = |id: &'static str, selected: bool, title: &'static str, desc: &'static str, mode_val: &'static str, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .items_start()
+                .gap_3()
+                .cursor_pointer()
+                .py_0p5()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    store::update_settings(|st| st.doh_mode = mode_val.into());
+                    this.verify_doh(cx);
+                    cx.refresh_windows();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .mt_0p5()
+                        .size(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if selected { p.accent } else { p.text2 })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| d.child(div().size(px(8.)).rounded_full().bg(p.accent))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(t(title)))
+                        .child(div().text_xs().text_color(p.text2).child(t(desc))),
+                )
+        };
+        let prov_label = if s.doh_provider == "custom" { t("Custom").to_string() } else { "Cloudflare".to_string() };
+        let prov_items = vec![
+            ("Cloudflare".to_string(), String::new(), s.doh_provider != "custom", "cloudflare".to_string()),
+            (t("Custom").to_string(), String::new(), s.doh_provider == "custom", "custom".to_string()),
+        ];
+        let doh_card = card(cx).child(
+            div()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(t("DNS over HTTPS")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text2)
+                                .child(t("Domain Name System over HTTPS (DoH) encrypts site lookups so it's harder for your internet provider or others to see what websites you're about to visit.")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .pb_3()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .flex_none()
+                                .rounded(px(8.))
+                                .bg(badge_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(badge_icon).size_4().text_color(if !is_custom || !s.proxy.trim().is_empty() { p.text2 } else { white() })),
+                        )
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(status_msg)),
+                )
+                .child(radio(
+                    "doh-default",
+                    !is_custom,
+                    "Default",
+                    "Use your default system DNS resolver",
+                    "default",
+                    cx,
+                ))
+                .child(radio(
+                    "doh-custom",
+                    is_custom,
+                    "Custom",
+                    "Always use secure DNS with control over your provider",
+                    "custom",
+                    cx,
+                ))
+                .when(is_custom, |d| {
+                    d.child(
+                        div()
+                            .pl_7()
+                            .pt_0p5()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("doh-warn-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        store::update_settings(|st| st.doh_warn_fallback ^= true);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if s.doh_warn_fallback { p.accent } else { p.text2 })
+                                            .when(s.doh_warn_fallback, |d| d.bg(p.accent))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(s.doh_warn_fallback, |d| d.child(icon("check").size_3().text_color(white()))),
+                                    )
+                                    .child(div().text_sm().text_color(p.text).child(t("Always warn me if secure DNS isn't available"))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.text2).child(t("Choose provider:")))
+                                    .child(self.select("doh_prov", prov_label, 200., prov_items, |st, v| st.doh_provider = v, cx)),
+                            )
+                            .when(s.doh_provider == "custom", |d| {
+                                d.child(
+                                    div()
+                                        .pt_0p5()
+                                        .child(text_field(&self.input("doh_custom_url"), 320., cx)),
+                                )
+                            }),
+                    )
+                }),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                card(cx)
+                    .child(row(
+                        "Playback client",
+                        "Which YouTube app Rova presents itself as to get video streams. Try another one if videos stop playing or fail to load.",
+                        self.choice(
+                            "sb2",
+                            &[
+                                ("auto".to_string(), "Auto (recommended)"),
+                                ("tv".to_string(), "TV (plays with your sign-in)"),
+                                ("visionos".to_string(), "visionOS"),
+                                ("android_vr".to_string(), "Android VR"),
+                                ("ytdlp".to_string(), "yt-dlp"),
+                            ],
+                            if s.stream_backend == "innertube" { "visionos".to_string() } else { s.stream_backend.clone() },
+                            |s, v| {
+                                s.stream_backend = v;
+                                crate::api::streams::clear_cache();
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ))
+                    .child(row("Use IPv4 only", "Force IPv4 for new requests. Turn this off if YouTube flags your IPv4 connection.", switch("ipv4", s.ipv4_only, |s, v| s.ipv4_only = v, cx), cx))
+                    .child(row("Proxy", "Restart required", text_field(&self.input("proxy"), 320., cx), cx)),
+            )
+            .child(doh_card)
     }
 
     fn downloads(&self, cx: &mut Context<Self>) -> Div {

@@ -916,7 +916,13 @@ impl Player {
                         }
                         self.cache_ranges = Some(ranges);
                     }
-                    ("speed", PropValue::Double(_)) => {}
+                    ("speed", PropValue::Double(v)) => {
+                        if self.boost.is_none() && (v - self.speed).abs() > 0.01 {
+                            if let Some(m) = &self.mpv {
+                                m.set_f64("speed", self.speed);
+                            }
+                        }
+                    }
                     ("volume", PropValue::Double(v)) => self.volume = v,
                     // a SponsorBlock mute segment isn't the user muting: keep `muted` the
                     // user's own choice, or leaving the segment never unmutes (#322)
@@ -1401,7 +1407,9 @@ impl Player {
         };
         self.load_serial += 1;
         self.fallback_tried = false;
-        self.boost = None;
+        if self.boost.take().is_some() {
+            mpv.set_f64("speed", self.speed);
+        }
         self.live_rejoins = 0;
         self.streams_fetched_at = None;
         self.paused_since = None;
@@ -1958,6 +1966,7 @@ impl Player {
     }
 
     pub fn audio_tracks(&self) -> Vec<String> {
+        let default_lang = self.default_audio_track();
         let mut t: Vec<String> = self
             .streams
             .as_ref()
@@ -1965,7 +1974,23 @@ impl Player {
             .unwrap_or_default();
         t.sort();
         t.dedup();
+        if let Some(def) = default_lang {
+            if let Some(pos) = t.iter().position(|x| x == &def) {
+                let d = t.remove(pos);
+                t.insert(0, d);
+            }
+        }
         t
+    }
+
+    pub fn default_audio_track(&self) -> Option<String> {
+        self.streams.as_ref().and_then(|s| {
+            s.audio
+                .iter()
+                .find(|a| a.audio_default)
+                .and_then(|a| a.audio_language.clone())
+                .or_else(|| s.audio.iter().find_map(|a| a.audio_language.clone()))
+        })
     }
 
     pub fn current_height(&self) -> u32 {
@@ -2057,6 +2082,9 @@ impl Player {
     }
 
     pub fn set_paused(&mut self, p: bool, cx: &mut App) {
+        if p && self.boost.is_some() {
+            self.end_boost();
+        }
         if !p {
             self.note_activity();
         }
